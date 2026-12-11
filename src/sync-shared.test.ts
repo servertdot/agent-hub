@@ -9,7 +9,8 @@ import {
   hubLibrarySkillsDir,
   hubWorkspaceSkillsDir,
 } from "./paths.ts";
-import { setActiveProfile } from "./config.ts";
+import { loadProfile, setActiveProfile } from "./config.ts";
+import { applyProfile } from "./apply.ts";
 
 async function makeSkill(root: string, name: string): Promise<string> {
   const dir = join(root, name);
@@ -120,6 +121,33 @@ describe("syncSharedToActiveProfile", () => {
     expect(existsSync(join(hubWorkspaceSkillsDir("lab"), "libbed"))).toBe(
       false,
     );
+  });
+
+  test("sync and apply keep diverging packages intact, including nested resources", async () => {
+    const workspace = await makeSkill(hubWorkspaceSkillsDir("lab"), "review");
+    const live = await makeSkill(join(home, ".cursor", "skills"), "review");
+    for (const dir of [workspace, live]) await mkdir(join(dir, "assets"));
+    await writeFile(join(workspace, "assets", "template"), "saved");
+    await writeFile(join(live, "assets", "template"), "edited");
+    const result = await syncSharedToActiveProfile();
+    expect(result.conflicts[0]?.detail).toContain(workspace);
+    expect(result.conflicts[0]?.detail).toContain(live);
+    await applyProfile({ profile: await loadProfile("lab") });
+    expect(await readFile(join(live, "assets", "template"), "utf8")).toBe("edited");
+    expect(await readFile(join(workspace, "assets", "template"), "utf8")).toBe("saved");
+  });
+
+  test("two incoming skills with one name and different contents remain in place", async () => {
+    const shared = await makeSkill(agentsSkillsPath(), "review");
+    const cursor = await makeSkill(join(home, ".cursor", "skills"), "review");
+    await writeFile(join(cursor, "extra"), "edited");
+    for (const dryRun of [true, false]) {
+      const result = await syncSharedToActiveProfile({ dryRun });
+      expect(result.added).toEqual([]);
+      expect(result.conflicts[0]?.name).toBe("review");
+      expect(existsSync(join(shared, "SKILL.md"))).toBe(true);
+      expect(existsSync(join(cursor, "extra"))).toBe(true);
+    }
   });
 
   test("absorbs real skill from codex harness dir into active profile", async () => {

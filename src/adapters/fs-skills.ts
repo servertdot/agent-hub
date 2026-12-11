@@ -5,12 +5,14 @@ import {
   unlink,
   mkdir,
   rename,
+  readlink,
   rm,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import type { HarnessId, OpResult, SkillRef } from "../types.ts";
 import { hubLibrarySkillsDir } from "../paths.ts";
+import { isDuplicateSkill, replaceSkillSymlink } from "../skill-contents.ts";
 
 /** List skill directories that contain SKILL.md under roots. */
 export async function listSkillDirs(
@@ -51,10 +53,16 @@ export async function setSkillLink(opts: {
   sourcePath: string | undefined;
   enabled: boolean;
   dryRun: boolean;
+  /** In a preview, sync may already have scheduled this directory to move. */
+  vacated?: boolean;
 }): Promise<OpResult> {
   const { harness, targetDir, name, sourcePath, enabled, dryRun } = opts;
   const dest = join(targetDir, name);
   const action = enabled ? "enable" : "disable";
+  const st = dryRun && opts.vacated ? undefined : await lstat(dest).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return undefined;
+  });
 
   if (enabled) {
     if (!sourcePath) {
@@ -67,18 +75,11 @@ export async function setSkillLink(opts: {
         detail: "no catalog source path",
       };
     }
-    if (existsSync(dest)) {
-      const st = await lstat(dest);
-      if (st.isSymbolicLink() || st.isDirectory()) {
-        return {
-          harness,
-          kind: "skill",
-          name,
-          action: "noop",
-          status: "ok",
-          detail: "already present",
-        };
-      }
+    if (st && !st.isSymbolicLink()) {
+      return { harness, kind: "skill", name, action, status: "skipped", detail: `occupied: kept ${dest}` };
+    }
+    if (st && resolve(targetDir, await readlink(dest)) === resolve(sourcePath)) {
+      return { harness, kind: "skill", name, action: "noop", status: "ok", detail: "already linked to this workspace" };
     }
     if (dryRun) {
       return {
@@ -91,7 +92,11 @@ export async function setSkillLink(opts: {
       };
     }
     await mkdir(targetDir, { recursive: true });
-    await symlink(sourcePath, dest);
+    if (st) {
+      await replaceSkillSymlink(dest, sourcePath);
+    } else {
+      await symlink(sourcePath, dest);
+    }
     return {
       harness,
       kind: "skill",
@@ -103,7 +108,7 @@ export async function setSkillLink(opts: {
   }
 
   // disable
-  if (!existsSync(dest)) {
+  if (!st) {
     return {
       harness,
       kind: "skill",
@@ -113,7 +118,6 @@ export async function setSkillLink(opts: {
       detail: "already absent",
     };
   }
-  const st = await lstat(dest);
   if (st.isSymbolicLink()) {
     if (dryRun) {
       return {
@@ -159,6 +163,9 @@ export async function setSkillLink(opts: {
       status: "ok",
       detail: `moved to library ${lib}`,
     };
+  }
+  if (!(await isDuplicateSkill(lib, dest))) {
+    return { harness, kind: "skill", name, action, status: "skipped", detail: `conflict: kept ${dest} and ${lib}` };
   }
   if (dryRun) {
     return {

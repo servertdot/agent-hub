@@ -3,10 +3,12 @@ import { dirname } from "node:path";
 import { existsSync } from "node:fs";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
+  HARNESSES,
   HubConfigSchema,
   McpCatalogSchema,
   ProfileSchema,
   type HubConfig,
+  type HarnessId,
   type McpCatalog,
   type Profile,
 } from "./types.ts";
@@ -19,6 +21,12 @@ import {
   hubStatePath,
   hubWorkspacesDir,
 } from "./paths.ts";
+
+/** Legacy harness roots are always scanned. Antigravity is opt-in. */
+export async function skillImportHarnesses() {
+  const { harnesses } = await loadConfig();
+  return HARNESSES.filter(id => id !== "antigravity" || harnesses.antigravity);
+}
 
 export async function ensureHubLayout(): Promise<void> {
   await mkdir(hubDir(), { recursive: true });
@@ -38,7 +46,7 @@ export async function ensureHubLayout(): Promise<void> {
 }
 
 export async function loadConfig(): Promise<HubConfig> {
-  await ensureHubLayout();
+  if (!existsSync(hubConfigPath())) return HubConfigSchema.parse({});
   const raw = await readFile(hubConfigPath(), "utf8");
   return HubConfigSchema.parse(parseYaml(raw) ?? {});
 }
@@ -59,10 +67,14 @@ export async function saveConfig(patch: Partial<HubConfig>): Promise<string> {
 }
 
 export async function loadProfile(name: string): Promise<Profile> {
+  const profile = await loadProfileIfExists(name);
+  if (!profile) throw new Error(`profile not found: ${name} (${hubProfilesDir()}/${name}.yaml)`);
+  return profile;
+}
+
+export async function loadProfileIfExists(name: string): Promise<Profile | undefined> {
   const path = `${hubProfilesDir()}/${name}.yaml`;
-  if (!existsSync(path)) {
-    throw new Error(`profile not found: ${name} (${path})`);
-  }
+  if (!existsSync(path)) return undefined;
   const raw = await readFile(path, "utf8");
   const data = parseYaml(raw) ?? {};
   return ProfileSchema.parse({ ...data, name: data.name ?? name });
@@ -77,7 +89,7 @@ export async function saveProfile(profile: Profile): Promise<string> {
 }
 
 export async function listProfiles(): Promise<string[]> {
-  await ensureHubLayout();
+  if (!existsSync(hubProfilesDir())) return [];
   const { readdir } = await import("node:fs/promises");
   const files = await readdir(hubProfilesDir());
   return files
@@ -87,7 +99,7 @@ export async function listProfiles(): Promise<string[]> {
 }
 
 export async function loadMcpCatalog(): Promise<McpCatalog> {
-  await ensureHubLayout();
+  if (!existsSync(hubMcpCatalogPath())) return McpCatalogSchema.parse({});
   const raw = await readFile(hubMcpCatalogPath(), "utf8");
   return McpCatalogSchema.parse(parseYaml(raw) ?? {});
 }
@@ -96,6 +108,31 @@ export async function setActiveProfile(name: string): Promise<void> {
   await ensureHubLayout();
   const state = { activeProfile: name, updatedAt: new Date().toISOString() };
   await writeFile(hubStatePath(), `${JSON.stringify(state, null, 2)}\n`, "utf8");
+}
+
+type MigrationSkills = Record<string, Partial<Record<HarnessId, boolean>>>;
+
+async function readMigrationState(): Promise<{ activeProfile?: string; migratedSkills?: MigrationSkills }> {
+  if (!existsSync(hubStatePath())) return {};
+  return JSON.parse(await readFile(hubStatePath(), "utf8"));
+}
+
+export async function pendingMigrationSkills(): Promise<MigrationSkills> {
+  const state = await readMigrationState();
+  return state.activeProfile ? {} : state.migratedSkills ?? {};
+}
+
+/** Until the first apply, keep the harness membership that moving files to
+ * the library would otherwise erase. Repeated migrations add to this record. */
+export async function rememberMigrationSkills(live: ReadonlyMap<string, { flags: Partial<Record<HarnessId, boolean>> }>): Promise<void> {
+  if (!live.size) return;
+  const state = await readMigrationState();
+  if (state.activeProfile) return;
+  const migratedSkills = state.migratedSkills ?? {};
+  for (const [name, { flags }] of live) {
+    migratedSkills[name] = { ...migratedSkills[name], ...flags };
+  }
+  await writeFile(hubStatePath(), JSON.stringify({ ...state, migratedSkills }, null, 2) + "\n", "utf8");
 }
 
 export async function getActiveProfile(): Promise<string | undefined> {

@@ -24,6 +24,8 @@ export type ViewState = {
   rows: MatrixRow[];
   /** Staged overrides on top of profile baseline (or live when no profile). */
   staged: StageMap;
+  /** Unsaved edits for other profiles in this editor session. */
+  drafts?: ReadonlyMap<string, StageMap>;
   cursor: number;
   harnessTab: "all" | HarnessId;
   /** Active top tab — skills, MCP, or harness enable list. */
@@ -38,18 +40,19 @@ export type ViewState = {
   harnessEnabled: HarnessEnabled;
 };
 
-export const MAIN_TABS: MainTab[] = ["skill", "mcp", "harness"];
+export const MAIN_TABS: MainTab[] = ["skill", "mcp", "plugin", "harness"];
 
 /** Resource-only tabs (have bulk on/off). */
-export const KIND_TABS: ResourceKind[] = ["skill", "mcp"];
+export const KIND_TABS: ResourceKind[] = ["skill", "mcp", "plugin"];
 
 export function isResourceTab(tab: MainTab): tab is ResourceKind {
-  return tab === "skill" || tab === "mcp";
+  return tab === "skill" || tab === "mcp" || tab === "plugin";
 }
 
 export function mainTabLabel(tab: MainTab): string {
   if (tab === "skill") return "Skills";
   if (tab === "mcp") return "MCP";
+  if (tab === "plugin") return "Plugins";
   return "Harnesses";
 }
 
@@ -67,6 +70,7 @@ export function defaultHarnessEnabled(
     codex: flags?.codex !== false,
     pi: flags?.pi !== false,
     omp: flags?.omp !== false,
+    antigravity: flags?.antigravity === true,
   };
 }
 
@@ -84,6 +88,7 @@ export function countByKind(
   return {
     skill: rows.filter((r) => r.kind === "skill").length,
     mcp: rows.filter((r) => r.kind === "mcp").length,
+    plugin: rows.filter((r) => r.kind === "plugin").length,
   };
 }
 
@@ -95,7 +100,7 @@ export function profileDesired(
   harness: HarnessId,
 ): boolean | undefined {
   if (!profile) return undefined;
-  const bucket = kind === "skill" ? profile.skills : profile.mcp;
+  const bucket = kind === "skill" ? profile.skills : kind === "mcp" ? profile.mcp : (profile.plugins ?? {});
   return bucket[name]?.[harness];
 }
 
@@ -107,6 +112,7 @@ export function baselineFlag(
 ): boolean | undefined {
   const fromProfile = profileDesired(profile, row.kind, row.name, harness);
   if (fromProfile !== undefined) return fromProfile;
+  if (row.kind === "plugin" && profile && harness === "claude") return false;
   return row.flags[harness];
 }
 
@@ -116,6 +122,11 @@ export function effectiveFlag(
   staged: StageMap,
   profile?: Profile,
 ): boolean | undefined {
+  if (row.plugin) {
+    if (harness !== "claude") return undefined;
+    const k = cellKey("plugin", row.plugin, "claude");
+    return staged.get(k) ?? (profile ? profile.plugins?.[row.plugin]?.claude === true : row.flags.claude);
+  }
   const k = cellKey(row.kind, row.name, harness);
   if (staged.has(k)) return staged.get(k);
   return baselineFlag(row, harness, profile);
@@ -126,6 +137,7 @@ export function toggleCell(
   row: MatrixRow,
   harness: HarnessId,
 ): ViewState {
+  if (row.plugin || (row.kind === "plugin" && harness !== "claude")) return state;
   const base = baselineFlag(row, harness, state.profile);
   const k = cellKey(row.kind, row.name, harness);
   if (base === undefined && !state.staged.has(k)) {
@@ -153,8 +165,9 @@ export function setKindFlags(
 ): ViewState {
   const staged = new Map(state.staged);
   for (const row of state.rows) {
-    if (row.kind !== kind) continue;
+    if (row.kind !== kind || row.plugin) continue;
     for (const h of harnesses) {
+      if (row.kind === "plugin" && h !== "claude") continue;
       const base = baselineFlag(row, h, state.profile);
       const k = cellKey(row.kind, row.name, h);
       if (enabled === (base ?? false)) staged.delete(k);
@@ -196,10 +209,11 @@ export function setAllHarnesses(
       codex: false,
       pi: false,
       omp: false,
+      antigravity: false,
     });
     return { ...state, harnessEnabled: next };
   }
-  return { ...state, harnessEnabled: defaultHarnessEnabled() };
+  return { ...state, harnessEnabled: defaultHarnessEnabled({ antigravity: true }) };
 }
 
 export function harnessFlagsEqual(a: HarnessEnabled, b: HarnessEnabled): boolean {
@@ -222,7 +236,7 @@ export function visibleRows(state: ViewState): MatrixRow[] {
       }
     }
     if (!q) return true;
-    return r.name.toLowerCase().includes(q);
+    return r.name.toLowerCase().includes(q) || (r.plugin?.toLowerCase().includes(q) ?? false);
   });
   if (state.sort === "cost") {
     return [...filtered].sort((a, b) => {
@@ -230,7 +244,7 @@ export function visibleRows(state: ViewState): MatrixRow[] {
       return d !== 0 ? d : a.name.localeCompare(b.name);
     });
   }
-  return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+  return [...filtered].sort((a, b) => Number(!!a.plugin) - Number(!!b.plugin) || (a.plugin ?? "").localeCompare(b.plugin ?? "") || a.name.localeCompare(b.name));
 }
 
 export function cycleMainTab(current: MainTab): MainTab {
@@ -247,20 +261,22 @@ export function cycleKindTab(current: ResourceKind): ResourceKind {
 export function stagedToProfileMaps(state: ViewState): {
   skills: Record<string, Partial<Record<HarnessId, boolean>>>;
   mcp: Record<string, Partial<Record<HarnessId, boolean>>>;
+  plugins: Record<string, Partial<Record<HarnessId, boolean>>>;
 } {
   const skills: Record<string, Partial<Record<HarnessId, boolean>>> = {};
   const mcp: Record<string, Partial<Record<HarnessId, boolean>>> = {};
+  const plugins: Record<string, Partial<Record<HarnessId, boolean>>> = {};
   for (const [key, value] of state.staged) {
     const [kind, name, harness] = key.split(":") as [
       ResourceKind,
       string,
       HarnessId,
     ];
-    const bucket = kind === "skill" ? skills : mcp;
+    const bucket = kind === "skill" ? skills : kind === "mcp" ? mcp : plugins;
     bucket[name] ??= {};
     bucket[name]![harness] = value;
   }
-  return { skills, mcp };
+  return { skills, mcp, plugins };
 }
 
 /**
@@ -271,15 +287,18 @@ export function stagedToProfileMaps(state: ViewState): {
 export function buildFullProfile(state: ViewState, description?: string): Profile {
   const skills: Profile["skills"] = { ...(state.profile?.skills ?? {}) };
   const mcp: Profile["mcp"] = { ...(state.profile?.mcp ?? {}) };
+  const plugins: NonNullable<Profile["plugins"]> = { ...(state.profile?.plugins ?? {}) };
 
   for (const row of state.rows) {
+    if (row.plugin) continue;
     const flags = {} as Record<HarnessId, boolean>;
     for (const h of HARNESSES) {
       flags[h] =
         effectiveFlag(row, h, state.staged, state.profile) === true;
     }
     if (row.kind === "skill") skills[row.name] = flags;
-    else mcp[row.name] = flags;
+    else if (row.kind === "mcp") mcp[row.name] = flags;
+    else plugins[row.name] = flags;
   }
 
   return {
@@ -290,21 +309,30 @@ export function buildFullProfile(state: ViewState, description?: string): Profil
       `Edited in TUI at ${new Date().toISOString()}`,
     skills,
     mcp,
+    plugins,
   };
 }
 
-/** Switch editor to another profile; drops local staged edits. */
+/** Carry each profile's staged cells across switches, keeping the loaded
+ * profile as the baseline. Harness enable switches are hub-wide. */
 export function loadProfileIntoState(
   state: ViewState,
-  profile: Profile,
+  profile: Profile | string,
   rows?: MatrixRow[],
 ): ViewState {
+  const name = typeof profile === "string" ? profile : profile.name;
+  const drafts = new Map(state.drafts);
+  if (state.staged.size) drafts.set(state.profileName, state.staged);
+  else drafts.delete(state.profileName);
+  const staged = drafts.get(name) ?? new Map<CellKey, boolean>();
+  drafts.delete(name);
   return {
     ...state,
-    profileName: profile.name,
-    profile,
+    profileName: name,
+    profile: typeof profile === "string" ? undefined : profile,
     rows: rows ?? state.rows,
-    staged: new Map(),
+    drafts,
+    staged,
     cursor: 0,
   };
 }
@@ -314,19 +342,14 @@ export function newProfileIntoState(
   state: ViewState,
   name: string,
 ): ViewState {
-  return {
-    ...state,
-    profileName: name,
-    profile: {
-      name,
-      description: `Empty profile created ${new Date().toISOString()}`,
-      skills: {},
-      mcp: {},
-    },
-    rows: [],
-    staged: new Map(),
-    cursor: 0,
+  const blank: Profile = {
+    name,
+    description: `Empty profile created ${new Date().toISOString()}`,
+    skills: {},
+    mcp: {},
   };
+  const inherited = state.rows.filter((row) => row.kind === "plugin" || !!row.plugin);
+  return loadProfileIntoState(state, blank, inherited);
 }
 
 export function cycleProfileName(

@@ -1,6 +1,6 @@
 ---
 name: agent-hub
-description: Manage skills and MCP across Cursor, Claude Code, Codex, pi, and OMP via agent-hub profiles/workspaces. Use when switching profiles, installing/removing/copying skills or MCP, syncing npx/harness installs into the active profile, applying or diffing a profile, or debugging why a harness still shows the wrong skill set.
+description: Manage skills and MCP across Cursor, Claude Code, Codex, pi, OMP, and Antigravity via agent-hub profiles/workspaces. Use when switching profiles, installing/removing/copying skills or MCP, syncing npx/harness installs into the active profile, applying or diffing a profile, or debugging why a harness still shows the wrong skill set.
 ---
 
 # agent-hub
@@ -26,6 +26,8 @@ Layout:
   state.json                      # active profile
 ```
 
+Antigravity is opt-in through the TUI harness settings. It uses `~/.gemini/config/skills` and `~/.gemini/config/mcp_config.json`.
+
 Harness live skills (hub-managed): `~/.cursor/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.pi/agent/skills`, `~/.omp/agent/skills`.  
 `~/.agents/skills` is **parked empty** so shared Agent Skills paths cannot leak across profiles.
 
@@ -36,7 +38,9 @@ Harness live skills (hub-managed): `~/.cursor/skills`, `~/.claude/skills`, `~/.c
 - Change membership with hub commands or TUI, then `apply`.
 - After `npx skills add …` or dropping a skill into a harness dir: `agent-hub sync --apply` (or `watch --apply`).
 - Prefer `agent-hub diff <profile>` before a risky apply.
-- Copy between profiles with `skill copy` (source kept).
+- Use `agent-hub profile save <name>` to capture live harness flags and user plugins. On first setup, run it after `migrate` and before the first `apply` to retain original skill membership.
+- A sync conflict lists the package paths. Compare the complete packages, resolve the difference, then rerun `sync --apply`.
+- Copy between profiles with `skill copy` / `mcp copy` (source kept).
 
 **Don't**
 
@@ -68,9 +72,11 @@ agent-hub watch [--apply]          # same, continuous
 agent-hub mcp install <file> [--name N] [--apply]
 agent-hub mcp remove <name> [--apply]
 agent-hub mcp adopt <name> [--apply]
+agent-hub mcp copy <name…> --from A --to B [--apply]
+agent-hub mcp copy --all --from A --to B [--apply]
 agent-hub mcp list
 
-agent-hub tui                      # w=save draft, Enter=apply, c/C=copy skills
+agent-hub tui                      # w=save draft, Enter=apply, c/C=copy skills|MCP
 ```
 
 New empty profile (TUI `+ new` or):
@@ -93,12 +99,18 @@ agent-hub apply <name>             # clears hub projections on harnesses
 
 ## TUI cheatsheet
 
-- Sidebar click = load profile (not apply)
-- `w` = save YAML only
+- Sidebar markers are `●` active, `✎` editing and `*` unsaved. Switching profiles retains drafts for the current session.
+- `w` saves the open profile and changed global harness settings.
 - Enter = save + apply (+ prune)
-- Skills tab: `c` copy focused / `C` copy visible → pick target profile → Enter
+- Skills or MCP tab: `c` copy focused / `C` copy visible → pick target profile → Enter
 - `d` / `e` = bulk off/on for current kind tab
 
 ## Secrets
 
 Prefer `$ENV_NAME` in MCP configs. Use `import-mcp`, `scrub-catalog`, `scrub-harnesses --write` when cleaning pasted tokens. Never commit secrets into profile or catalog YAML.
+
+## Claude Code plugins
+
+The Plugins tab lists installed user-scope Claude Code plugins; toggle the Claude column, save and apply. Profiles can contain `plugins: { "my-plugin@marketplace": { claude: true } }`. Applying a profile disables user-scope plugins not enabled in it, including when an older profile has no `plugins` section. Use `agent-hub diff <profile>` first to preview. Agent Hub edits user `enabledPlugins` only, never installs or removes plugin files. Project/local/managed/session settings can override this user scope. `CLAUDE_CONFIG_DIR` is respected.
+
+Skills supplied by user-scope Claude plugins appear in Skills as read-only inherited rows. Their state follows the plugin in the Plugins tab, including staged changes; they are not standalone skills and cannot be copied or toggled individually.

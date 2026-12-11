@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 import { defineCommand, runMain } from "citty";
 import { render } from "ink";
 import React from "react";
@@ -9,9 +9,12 @@ import {
   listProfiles,
   loadConfig,
   loadProfile,
+  loadProfileIfExists,
+  rememberMigrationSkills,
   saveProfile,
 } from "./config.ts";
 import {
+  discoverLiveSkills,
   discoverMatrix,
   formatMatrix,
   formatMatrixFooter,
@@ -23,7 +26,7 @@ import {
   hubLibrarySkillsDir,
   hubWorkspaceSkillsDir,
 } from "./paths.ts";
-import { adapters } from "./adapters/index.ts";
+import { adapters, enabledAdapters } from "./adapters/index.ts";
 import { HARNESSES, type HarnessId } from "./types.ts";
 import {
   adoptSkillFromLibrary,
@@ -33,12 +36,14 @@ import {
   listLibrarySkills,
   listWorkspaceSkills,
   migrateSkillsToLibrary,
-  ensureSharedParked,
   removeSkillFromWorkspace,
 } from "./workspace.ts";
 import {
   adoptMcpFromGlobal,
+  copyMcpBetweenProfiles,
+  formatMcpCopyOps,
   installMcpToProfile,
+  listProfileMcpNames,
   loadWorkspaceMcpCatalog,
   removeMcpFromProfile,
 } from "./profile-mcp.ts";
@@ -62,14 +67,29 @@ import {
 import { copyFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = join(
+      fileURLToPath(new URL("..", import.meta.url)),
+      "package.json",
+    );
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+      version?: unknown;
+    };
+    return typeof parsed.version === "string" ? parsed.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
 
 const main = defineCommand({
   meta: {
     name: "agent-hub",
-    version: "0.1.0",
+    version: readPackageVersion(),
     description:
-      "Manage skills & MCP across Cursor, Claude Code, Codex, pi, and OMP",
+      "Manage skills & MCP across Cursor, Claude Code, Codex, pi, OMP, and Antigravity",
   },
   subCommands: {
     init: defineCommand({
@@ -150,16 +170,12 @@ const main = defineCommand({
           });
           console.log(formatSyncSharedResult(synced));
         }
-        const ops = await migrateSkillsToLibrary({
-          dryRun,
-          skipShared: Boolean(active),
-          skipHarness: Boolean(active),
-        });
         if (!active) {
-          const parked = await ensureSharedParked(dryRun);
-          console.log(formatWorkspaceOps([...ops, parked]));
-        } else {
-          console.log(formatWorkspaceOps(ops));
+          if (!dryRun) {
+            const cfg = await loadConfig();
+            await rememberMigrationSkills(await discoverLiveSkills(enabledAdapters(cfg.harnesses), true));
+          }
+          console.log(formatWorkspaceOps(await migrateSkillsToLibrary({ dryRun })));
         }
       },
     }),
@@ -167,7 +183,7 @@ const main = defineCommand({
     sync: defineCommand({
       meta: {
         description:
-          "Absorb external skill installs (~/.agents + cursor/claude/codex/pi/omp) into the active profile",
+          "Absorb external skill installs (~/.agents + managed harnesses) into the active profile",
       },
       args: {
         profile: {
@@ -198,10 +214,10 @@ const main = defineCommand({
           profileName,
         });
         console.log(formatSyncSharedResult(synced));
-        if (args.apply && !dryRun && synced.added.length) {
+        if (args.apply && !dryRun && synced.vacated.length) {
           const profile = await loadProfile(profileName);
           console.log(formatResults(await applyProfile({ profile })));
-        } else if (synced.added.length && !args.apply && !dryRun) {
+        } else if (synced.vacated.length && !args.apply && !dryRun) {
           console.log(`next: agent-hub apply ${profileName}`);
         }
         if (synced.conflicts.length) {
@@ -234,7 +250,7 @@ const main = defineCommand({
         } = await import("./sync-shared.ts");
         const locked = args.profile ? String(args.profile) : undefined;
         console.log(
-          `watching → profile ${locked ?? "(active)"}:\n${externalSkillRoots()
+          `watching → profile ${locked ?? "(active)"}:\n${(await externalSkillRoots())
             .map((r) => `  ${r.path}`)
             .join("\n")}`,
         );
@@ -251,7 +267,7 @@ const main = defineCommand({
               console.log(formatSyncSharedResult(result));
               if (
                 args.apply &&
-                result.added.length &&
+                result.vacated.length &&
                 !result.conflicts.length
               ) {
                 const profile = await loadProfile(result.profileName);
@@ -379,6 +395,7 @@ const main = defineCommand({
                 codex: false,
                 pi: false,
                 omp: false,
+                antigravity: false,
               };
               const withOff = {
                 ...profile,
@@ -625,6 +642,7 @@ const main = defineCommand({
                 codex: false,
                 pi: false,
                 omp: false,
+                antigravity: false,
               };
               if (args.apply) {
                 console.log(
@@ -679,6 +697,74 @@ const main = defineCommand({
             }
           },
         }),
+        copy: defineCommand({
+          meta: {
+            description:
+              "Copy MCP def(s) + flags from one profile into another (keeps source)",
+          },
+          args: {
+            names: {
+              type: "positional",
+              required: false,
+              description:
+                "MCP name(s). Omit with --all to copy every MCP from --from",
+            },
+            from: {
+              type: "string",
+              description: "Source profile (default: active)",
+            },
+            to: {
+              type: "string",
+              required: true,
+              description: "Target profile",
+            },
+            all: {
+              type: "boolean",
+              description: "Copy all MCP from --from",
+            },
+            apply: {
+              type: "boolean",
+              description: "Apply the target profile after copy",
+            },
+            "dry-run": { type: "boolean" },
+          },
+          async run({ args }) {
+            await ensureHubLayout();
+            const active = await getActiveProfile();
+            const fromProfile =
+              (args.from ? String(args.from) : undefined) ?? active;
+            const toProfile = String(args.to);
+            if (!fromProfile) throw new Error("no source profile — pass --from");
+            const dryRun = Boolean(args["dry-run"]);
+            let names: string[] = [];
+            if (args.all) {
+              names = await listProfileMcpNames(fromProfile);
+            } else {
+              const raw = args.names;
+              if (Array.isArray(raw)) names = raw.map(String);
+              else if (raw) names = [String(raw)];
+            }
+            if (!names.length) {
+              throw new Error("pass mcp name(s) or --all");
+            }
+            const { ops, copied, skipped } = await copyMcpBetweenProfiles({
+              fromProfile,
+              toProfile,
+              names,
+              dryRun,
+            });
+            console.log(formatMcpCopyOps(ops));
+            console.log(
+              `copied: ${copied.length || 0}, skipped: ${skipped.length || 0}`,
+            );
+            if (args.apply && !dryRun && copied.length) {
+              const profile = await loadProfile(toProfile);
+              console.log(formatResults(await applyProfile({ profile })));
+            } else if (copied.length && !dryRun) {
+              console.log(`next: agent-hub apply ${toProfile}`);
+            }
+          },
+        }),
         list: defineCommand({
           meta: { description: "List active profile workspace MCP defs" },
           async run() {
@@ -717,7 +803,7 @@ const main = defineCommand({
       args: {
         type: {
           type: "string",
-          description: "Filter: skill | mcp",
+          description: "Filter: skill | mcp | plugin",
         },
         limit: {
           type: "string",
@@ -728,7 +814,7 @@ const main = defineCommand({
       async run({ args }) {
         let rows = await discoverMatrix();
         const type = args.type ? String(args.type) : undefined;
-        if (type === "skill" || type === "mcp") {
+        if (type === "skill" || type === "mcp" || type === "plugin") {
           rows = rows.filter((r) => r.kind === type);
         }
         rows = sortByCost(rows, "desc");
@@ -959,12 +1045,7 @@ const main = defineCommand({
           "tui-session";
         const rows = await discoverMatrix({ profileName });
 
-        let profile: Awaited<ReturnType<typeof loadProfile>> | undefined;
-        try {
-          profile = await loadProfile(profileName);
-        } catch {
-          profile = undefined;
-        }
+        const profile = await loadProfileIfExists(profileName);
 
         const dryRun = Boolean(args["dry-run"]);
         const useMenu = Boolean(args.menu) || !process.stdin.isTTY;
@@ -972,6 +1053,7 @@ const main = defineCommand({
         let result: TuiResult;
         if (useMenu) {
           result = await runNumberedMenu({
+            activeProfileName: active,
             rows,
             profileName,
             profile,
@@ -985,6 +1067,7 @@ const main = defineCommand({
           };
           const { waitUntilExit } = render(
             React.createElement(App, {
+              activeProfileName: active,
               rows,
               profileName,
               profile,
@@ -1007,6 +1090,7 @@ const main = defineCommand({
         const results = await applyProfile({
           profile: result.profile,
           dryRun: result.dryRun,
+          harnesses: result.harnesses,
         });
         console.log(
           formatResults(results, { verbose: Boolean(args.verbose) }),
@@ -1039,6 +1123,7 @@ async function bumpSkillInProfile(
     codex: false,
     pi: false,
     omp: false,
+    antigravity: false,
   };
   for (const id of HARNESSES) {
     flags[id] = cfg.harnesses[id] !== false;
@@ -1071,6 +1156,7 @@ async function bumpMcpInProfile(
     codex: false,
     pi: false,
     omp: false,
+    antigravity: false,
   };
   for (const id of HARNESSES) {
     flags[id] = cfg.harnesses[id] !== false;

@@ -1,3 +1,4 @@
+import { listClaudePlugins, listClaudePluginSkills } from "./claude-plugins.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { enabledAdapters } from "./adapters/index.ts";
@@ -11,13 +12,27 @@ import {
   liveTokenTotal,
 } from "./cost.ts";
 import {
-  harnessSkillDir,
+  agentsSkillsPath,
   hubLibrarySkillsDir,
   hubWorkspaceMcpPath,
   hubWorkspaceSkillsDir,
 } from "./paths.ts";
 import { loadWorkspaceMcpCatalog } from "./profile-mcp.ts";
 import { HARNESSES, type HarnessId, type MatrixRow } from "./types.ts";
+
+/** Live packages are recorded before the first migration moves their directories. */
+export async function discoverLiveSkills(ads: ReturnType<typeof enabledAdapters>, includeShared = false) {
+  const shared = includeShared ? await listSkillDirs([agentsSkillsPath()], "shared") : [];
+  const skills = new Map<string, { path: string; flags: Partial<Record<HarnessId, boolean>> }>();
+  for (const ad of ads) {
+    for (const ref of [...await ad.listSkills(), ...shared]) {
+      const skill = skills.get(ref.name) ?? { path: ref.path, flags: {} };
+      skill.flags[ad.id] = true;
+      skills.set(ref.name, skill);
+    }
+  }
+  return skills;
+}
 
 /**
  * Build matrix for a profile workspace:
@@ -33,6 +48,8 @@ export async function discoverMatrix(opts?: {
   withCosts?: boolean;
   /** Profile whose workspace defines the skill/MCP universe (default: active). */
   profileName?: string;
+  /** Include resources installed outside the current workspace when taking a snapshot. */
+  includeLive?: boolean;
 }): Promise<MatrixRow[]> {
   const withCosts = opts?.withCosts !== false;
   const cfg = await loadConfig();
@@ -70,10 +87,11 @@ export async function discoverMatrix(opts?: {
     }
   }
 
-  const ownedByHarness = new Map<HarnessId, Set<string>>();
-  for (const ad of ads) {
-    const owned = await listSkillDirs([harnessSkillDir(ad.id)], ad.id);
-    ownedByHarness.set(ad.id, new Set(owned.map((s) => s.name)));
+  const liveSkills = await discoverLiveSkills(ads, opts?.includeLive);
+  if (opts?.includeLive) {
+    for (const [name, skill] of liveSkills) {
+      universe.push({ name, path: skill.path, source: "live" });
+    }
   }
 
   const skillMap = new Map<string, Partial<Record<HarnessId, boolean>>>();
@@ -81,7 +99,7 @@ export async function discoverMatrix(opts?: {
   for (const s of universe) {
     const flags: Partial<Record<HarnessId, boolean>> = {};
     for (const ad of ads) {
-      flags[ad.id] = ownedByHarness.get(ad.id)?.has(s.name) ?? false;
+      flags[ad.id] = liveSkills.get(s.name)?.flags[ad.id] ?? false;
     }
     skillMap.set(s.name, flags);
     skillBasis.set(s.name, s.path);
@@ -111,7 +129,11 @@ export async function discoverMatrix(opts?: {
   for (const ad of ads) {
     const mcps = await ad.listMcp();
     for (const m of mcps) {
-      if (!mcpMap.has(m.name)) continue;
+      if (!mcpMap.has(m.name)) {
+        if (!opts?.includeLive) continue;
+        mcpMap.set(m.name, {});
+        mcpBasis.set(m.name, m.source);
+      }
       const flags = mcpMap.get(m.name)!;
       flags[ad.id] = m.enabled;
       mcpMap.set(m.name, flags);
@@ -146,12 +168,24 @@ export async function discoverMatrix(opts?: {
       basis: mcpBasis.get(name),
     });
   }
+  if (ads.some((ad) => ad.id === "claude")) {
+    const plugins = await listClaudePlugins();
+    for (const name of Object.keys(profileDoc?.plugins ?? {})) {
+      if (!plugins.has(name)) plugins.set(name, false);
+    }
+    for (const skill of await listClaudePluginSkills()) {
+      rows.push({ kind: "skill", name: skill.name, plugin: skill.plugin, flags: { claude: plugins.get(skill.plugin) === true }, basis: skill.path });
+    }
+    for (const [name, enabled] of [...plugins].sort(([a], [b]) => a.localeCompare(b))) {
+      rows.push({ kind: "plugin", name, flags: { claude: enabled }, basis: "Claude Code user plugins" });
+    }
+  }
   return withCosts ? attachCosts(rows) : rows;
 }
 
 export function formatMatrix(rows: MatrixRow[]): string {
   const cols = HARNESSES;
-  const header = ["kind", "name", "tok", ...cols].join("\t");
+  const header = ["kind", "name", "source", "tok", ...cols].join("\t");
   const lines = rows.map((r) => {
     const cells = cols.map((h) => {
       const v = r.flags[h];
@@ -159,7 +193,7 @@ export function formatMatrix(rows: MatrixRow[]): string {
       return v ? "●" : "○";
     });
     const tok = r.tokens != null ? String(r.tokens) : "-";
-    return [r.kind, r.name, tok, ...cells].join("\t");
+    return [r.kind, r.name, r.plugin ? `plugin:${r.plugin} (inherited)` : "standalone", tok, ...cells].join("\t");
   });
   return [header, ...lines].join("\n");
 }
@@ -170,6 +204,7 @@ export function formatMatrixFooter(rows: MatrixRow[]): string {
     `${s.resources} resources · ~${formatTok(s.liveTokens)} tok live`,
     `  skills: ${s.byKind.skill.count} (~${formatTok(s.byKind.skill.liveTokens)} live)`,
     `  mcp: ${s.byKind.mcp.count} (~${formatTok(s.byKind.mcp.liveTokens)} live)`,
+    `  plugins: ${s.byKind.plugin.count} (cost unknown)`,
     `formula: ${COST_FORMULA}`,
   ].join("\n");
 }

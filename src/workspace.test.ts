@@ -74,6 +74,7 @@ describe("workspace model", () => {
           codex: false,
           pi: false,
           omp: false,
+          antigravity: false,
         },
         "off-skill": {
           cursor: false,
@@ -81,6 +82,7 @@ describe("workspace model", () => {
           codex: false,
           pi: false,
           omp: false,
+          antigravity: false,
         },
       },
       mcp: {},

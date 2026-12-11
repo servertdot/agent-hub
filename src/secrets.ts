@@ -14,6 +14,35 @@ export function isEnvRef(value: string): boolean {
   return /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(value.trim());
 }
 
+/** True when an env entry only points back to the same-named process variable
+ * (e.g. TOKEN: "$TOKEN", TOKEN: "${TOKEN}", TOKEN: "${env:TOKEN}"). */
+export function isSameNameEnvRef(name: string, value: string): boolean {
+  return (
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) &&
+    (value === `$${name}` ||
+      value === `\${${name}}` ||
+      value === `\${env:${name}}`)
+  );
+}
+
+/** An automatic profile snapshot should not create another copy of a literal
+ * credential. Leave such definitions in the harness config that owns them. */
+export function canSnapshotMcpServer(name: string, server: McpServer): boolean {
+  if (scrubMcpServer(name, server).hits.length) return false;
+  const args = server.args ?? [];
+  if (args.some((arg, i) =>
+    looksLikeSecretValue(arg) ||
+    (arg.startsWith("-") && SENSITIVE_KEY.test(arg.split("=")[0]!) &&
+      !isEnvRef(arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : args[i + 1] ?? "")),
+  )) return false;
+  for (const raw of [server.url, ...args]) {
+    if (!raw) continue;
+    const url = URL.parse(raw);
+    if (url && (url.username || url.password || url.search || url.hash)) return false;
+  }
+  return true;
+}
+
 export function looksLikeSecretValue(value: string): boolean {
   if (!value || isEnvRef(value)) return false;
   const v = value.trim();

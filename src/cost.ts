@@ -111,6 +111,7 @@ export async function attachCosts(rows: MatrixRow[]): Promise<MatrixRow[]> {
           costBasis: est.basis,
         };
       }
+      if (row.kind === "plugin") return row;
       const est = estimateMcp();
       return {
         ...row,
@@ -161,6 +162,7 @@ export function costSummary(rows: MatrixRow[]): {
   const byKind: Record<ResourceKind, { count: number; liveTokens: number }> = {
     skill: { count: 0, liveTokens: 0 },
     mcp: { count: 0, liveTokens: 0 },
+    plugin: { count: 0, liveTokens: 0 },
   };
   for (const r of rows) {
     byKind[r.kind].count++;

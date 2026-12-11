@@ -14,6 +14,7 @@ export const roles = {
     codex: "cyan",
     pi: "green",
     omp: "magenta",
+    antigravity: "cyan",
   } as const,
 } as const;
 

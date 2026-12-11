@@ -2,9 +2,10 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import type { HarnessId, MatrixRow, Profile } from "../types.ts";
 import { HARNESSES } from "../types.ts";
-import { loadProfile, saveConfig, saveProfile } from "../config.ts";
+import { loadProfile, loadProfileIfExists, saveConfig, saveProfile } from "../config.ts";
 import { discoverMatrix } from "../discover.ts";
 import { formatTok, liveTokenTotal } from "../cost.ts";
+import { copyMcpBetweenProfiles } from "../profile-mcp.ts";
 import { copySkillsBetweenProfiles } from "../workspace.ts";
 import { glyphs, roles } from "./theme.ts";
 import type { TuiResult } from "./types.ts";
@@ -62,6 +63,7 @@ type Mode = "main" | "search" | "newName" | "copyTarget";
 type FocusPane = "sidebar" | "main";
 
 type Props = {
+  activeProfileName?: string;
   rows: MatrixRow[];
   profileName?: string;
   profile?: Profile;
@@ -73,6 +75,7 @@ type Props = {
 };
 
 export function App({
+  activeProfileName,
   rows,
   profileName = "tui-session",
   profile,
@@ -118,8 +121,9 @@ export function App({
   const [flash, setFlash] = useState<string | null>(null);
   const [col, setCol] = useState(0);
   const [busy, setBusy] = useState(false);
-  /** Skill names waiting for a target profile (copy mode). */
+  /** Skill/MCP names waiting for a target profile (copy mode). */
   const [copyNames, setCopyNames] = useState<string[] | null>(null);
+  const [copyKind, setCopyKind] = useState<"skill" | "mcp">("skill");
 
   useEffect(() => {
     const onResize = () => setTermRows(stdout?.rows ?? 24);
@@ -139,7 +143,6 @@ export function App({
   const cols = harnessColumns(state.harnessTab, state.harnessEnabled);
   const stagedCount = state.staged.size;
   const harnessDirty = !harnessFlagsEqual(state.harnessEnabled, savedHarness);
-  const dirty = stagedCount > 0 || harnessDirty;
   const page = mainListPage(termRows);
   const bodyH = bodyHeight(termRows);
 
@@ -183,7 +186,7 @@ export function App({
     [sectionCounts],
   );
 
-  const applyKindFlags = (kind: "skill" | "mcp", enabled: boolean) => {
+  const applyKindFlags = (kind: "skill" | "mcp" | "plugin", enabled: boolean) => {
     const harnessesCols = harnessColumns(state.harnessTab, state.harnessEnabled);
     const scope =
       state.harnessTab === "all" ? "enabled harnesses" : state.harnessTab;
@@ -196,8 +199,8 @@ export function App({
     );
   };
 
-  const beginCopy = (skillNames: string[]) => {
-    const list = skillNames.filter(Boolean);
+  const beginCopy = (kind: "skill" | "mcp", itemNames: string[]) => {
+    const list = itemNames.filter(Boolean);
     if (!list.length) {
       setFlash("nothing to copy");
       return;
@@ -206,20 +209,23 @@ export function App({
       setFlash("need another profile to copy into");
       return;
     }
+    setCopyKind(kind);
     setCopyNames(list);
     setMode("copyTarget");
     setFocus("sidebar");
     const sideIdx = names.findIndex((n) => n !== state.profileName);
     setSideCursor(sideIdx >= 0 ? sideIdx : 0);
+    const label = kind === "mcp" ? "mcp" : "skills";
     setFlash(
       list.length === 1
         ? `copy ${list[0]} → pick profile (Enter) · Esc cancel`
-        : `copy ${list.length} skills → pick profile (Enter) · Esc cancel`,
+        : `copy ${list.length} ${label} → pick profile (Enter) · Esc cancel`,
     );
   };
 
   const cancelCopy = () => {
     setCopyNames(null);
+    setCopyKind("skill");
     setMode("main");
     setFocus("main");
     setFlash("copy cancelled");
@@ -233,17 +239,26 @@ export function App({
     }
     setBusy(true);
     try {
-      const { copied, skipped } = await copySkillsBetweenProfiles({
-        fromProfile: state.profileName,
-        toProfile,
-        names: copyNames,
-      });
+      const result =
+        copyKind === "mcp"
+          ? await copyMcpBetweenProfiles({
+              fromProfile: state.profileName,
+              toProfile,
+              names: copyNames,
+            })
+          : await copySkillsBetweenProfiles({
+              fromProfile: state.profileName,
+              toProfile,
+              names: copyNames,
+            });
+      const { copied, skipped } = result;
       setFlash(
         `copied ${copied.length} → ${toProfile}` +
           (skipped.length ? ` · skipped ${skipped.length}` : "") +
           " · apply that profile to project",
       );
       setCopyNames(null);
+      setCopyKind("skill");
       setMode("main");
       setFocus("main");
     } catch (err) {
@@ -270,20 +285,20 @@ export function App({
 
   const selectProfile = async (name: string) => {
     if (busy) return;
-    if (name === state.profileName && !dirty) {
+    if (name === state.profileName) {
       setFocus("main");
       return;
     }
     setBusy(true);
     try {
-      const loaded = await loadProfile(name);
+      const loaded = !profile && name === profileName
+        ? await loadProfileIfExists(name) ?? name
+        : await loadProfile(name);
       const nextRows = await discoverMatrix({ profileName: name });
       setState((s) => loadProfileIntoState(s, loaded, nextRows));
       setSideCursor(Math.max(0, names.indexOf(name)));
       setFlash(
-        dirty
-          ? `loaded ${name} (${nextRows.filter((r) => r.kind === "skill").length} skills, discarded edits)`
-          : `loaded ${name} (${nextRows.filter((r) => r.kind === "skill").length} skills)`,
+        state.drafts?.has(name) ? `restored draft for ${name}` : `editing ${name}`,
       );
       setFocus("main");
       setMode("main");
@@ -453,6 +468,10 @@ export function App({
       if (key.return) {
         const name = newName.trim();
         if (!name) return;
+        if (names.includes(name)) {
+          setFlash(`profile ${name} already exists`);
+          return;
+        }
         void (async () => {
           setBusy(true);
           try {
@@ -572,7 +591,7 @@ export function App({
           const built = dryRun
             ? buildFullProfile(state)
             : await persistAll();
-          onDone({ action: "apply", profile: built, dryRun });
+          onDone({ action: "apply", profile: built, dryRun, harnesses: state.harnessEnabled });
           exit();
         } catch (err) {
           setFlash(
@@ -605,15 +624,19 @@ export function App({
       return;
     }
 
-    // c = copy focused skill; C = copy all visible skills (current filter)
-    if (input === "c" && state.mainTab === "skill") {
+    // c = copy focused skill/MCP; C = copy all visible (current filter)
+    if (input === "c" && (state.mainTab === "skill" || state.mainTab === "mcp")) {
       const row = shown[state.cursor];
-      if (row) beginCopy([row.name]);
+      if (row?.plugin) setFlash(`inherited from ${row.plugin}; manage it in Plugins`);
+      else if (row) beginCopy(state.mainTab, [row.name]);
       else setFlash("nothing to copy");
       return;
     }
-    if (input === "C" && state.mainTab === "skill") {
-      beginCopy(shown.map((r) => r.name));
+    if (input === "C" && (state.mainTab === "skill" || state.mainTab === "mcp")) {
+      beginCopy(
+        state.mainTab,
+        shown.filter((r) => !r.plugin).map((r) => r.name),
+      );
       return;
     }
 
@@ -630,6 +653,10 @@ export function App({
       }
       const row = shown[state.cursor];
       if (!row) return;
+      if (row.plugin) {
+        setFlash(`inherited from ${row.plugin}; manage it in Plugins`);
+        return;
+      }
       const harness = cols[col] ?? cols[0];
       if (!harness) return;
       setState((s) => toggleCell(s, row, harness));
@@ -683,7 +710,8 @@ export function App({
       input === "t" ||
       input === "1" ||
       input === "2" ||
-      input === "3"
+      input === "3" ||
+      input === "4"
     ) {
       const next: MainTab =
         input === "1"
@@ -691,8 +719,8 @@ export function App({
           : input === "2"
             ? "mcp"
             : input === "3"
-              ? "harness"
-              : cycleMainTab(state.mainTab);
+              ? "plugin"
+              : input === "4" ? "harness" : cycleMainTab(state.mainTab);
       switchTab(next);
       return;
     }
@@ -751,7 +779,7 @@ export function App({
     }
   });
 
-  const title = `agent-hub  ${state.profileName}${dirty ? "*" : ""}  ${
+  const title = `agent-hub  ● active: ${activeProfileName ?? "(none)"}  ✎ editing: ${state.profileName}${stagedCount ? "*" : ""}  ${
     mode === "copyTarget" && copyNames
       ? `COPY ${copyNames.length} → pick profile`
       : state.mainTab === "harness"
@@ -778,7 +806,7 @@ export function App({
 
   return (
     <Box flexDirection="column" height={termRows}>
-      <Text bold color={roles.title}>
+      <Text bold color={roles.title} wrap="truncate-end">
         {title}
       </Text>
 
@@ -806,11 +834,10 @@ export function App({
             const selected = i === sideCursor;
             const editing =
               item.kind === "profile" && item.label === state.profileName;
-            const mark = editing && dirty ? "*" : editing ? "·" : " ";
-            const text = `${item.label}${mark === " " ? "" : mark}`.slice(
-              0,
-              SIDEBAR_WIDTH - 4,
-            );
+            const active = item.kind === "profile" && item.label === activeProfileName;
+            const draft = editing ? stagedCount > 0 : state.drafts?.has(item.label);
+            const marks = item.kind === "profile" ? `${active ? "●" : " "}${editing ? "✎" : " "}${draft ? "*" : " "}` : "   ";
+            const text = `${marks} ${item.label}`.slice(0, SIDEBAR_WIDTH - 4);
             return (
               <Text
                 key={item.key}
@@ -934,7 +961,7 @@ export function App({
                   const abs = start + i;
                   return (
                     <RowView
-                      key={`${row.kind}:${row.name}`}
+                      key={`${row.kind}:${row.plugin ?? "standalone"}:${row.name}:${row.basis ?? ""}`}
                       row={row}
                       cols={cols}
                       activeCol={col}
@@ -961,7 +988,7 @@ export function App({
             ? flash
             : mode === "copyTarget"
               ? "↑↓ pick profile  Enter copy  Esc cancel"
-              : "[ ] panes  1/2/3 tabs  c/C copy  w save  Enter apply  Tab toggle  Esc"}
+              : "[ ] panes  1/2/3/4 tabs  c/C copy skill|mcp  w save  Enter apply  Tab toggle  Esc"}
         </Text>
       </Box>
     </Box>
@@ -987,7 +1014,7 @@ function RowView({
   staged: ViewState["staged"];
   profile: Profile | undefined;
 }) {
-  const label = row.name.slice(0, NAME_WIDTH).padEnd(NAME_WIDTH);
+  const label = (row.plugin ? `↳ ${row.plugin.split("@")[0]}/${row.name}` : row.name).slice(0, NAME_WIDTH).padEnd(NAME_WIDTH);
   const tok = formatTok(row.tokens ?? 0).padStart(6);
   return (
     <Box>
@@ -1024,6 +1051,7 @@ function RowView({
           </Text>
         );
       })}
+      {row.plugin ? <Text color={roles.muted}>{`  inherited · ${row.plugin}`}</Text> : null}
     </Box>
   );
 }

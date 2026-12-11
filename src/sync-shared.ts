@@ -4,24 +4,29 @@ import { join } from "node:path";
 import {
   getActiveProfile,
   loadConfig,
-  loadProfile,
+  skillImportHarnesses,
+  loadProfileIfExists,
   saveProfile,
 } from "./config.ts";
-import { findSkillOwners, NameConflictError } from "./ownership.ts";
+import { findSkillOwners } from "./ownership.ts";
 import {
   agentsSkillsPath,
   harnessSkillDir,
+  hubLibrarySkillsDir,
   hubWorkspaceSkillsDir,
 } from "./paths.ts";
-import { HARNESSES, type HarnessId, type Profile } from "./types.ts";
+import type { HarnessId, Profile } from "./types.ts";
 import { ensureSharedParked, type WorkspaceOp } from "./workspace.ts";
+import { isDuplicateSkill } from "./skill-contents.ts";
 
 export type SyncSharedResult = {
   ops: WorkspaceOp[];
   /** Skill names newly claimed into the active profile. */
   added: string[];
   /** Names skipped due to conflict. */
-  conflicts: Array<{ name: string; detail: string }>;
+  conflicts: Array<{ name: string; detail: string; paths: string[] }>;
+  /** Install paths moved or deduplicated before harness projection. */
+  vacated: string[];
   profileName: string;
 };
 
@@ -30,17 +35,16 @@ type SkillSource = "agents" | HarnessId;
 type Candidate = {
   name: string;
   path: string;
-  source: SkillSource;
 };
 
 /** Roots we watch / scan for externally installed real skill dirs. */
-export function externalSkillRoots(): Array<{
+export async function externalSkillRoots(): Promise<Array<{
   source: SkillSource;
   path: string;
-}> {
+}>> {
   return [
     { source: "agents", path: agentsSkillsPath() },
-    ...HARNESSES.map((id) => ({
+    ...(await skillImportHarnesses()).map((id) => ({
       source: id as SkillSource,
       path: harnessSkillDir(id),
     })),
@@ -57,8 +61,9 @@ async function isRealSkillDir(path: string): Promise<boolean> {
 
 async function listCandidates(): Promise<Candidate[]> {
   const out: Candidate[] = [];
-  for (const root of externalSkillRoots()) {
+  for (const root of await externalSkillRoots()) {
     if (!existsSync(root.path)) continue;
+    if (root.source === "agents" && (await lstat(root.path)).isSymbolicLink()) continue;
     let entries: string[];
     try {
       entries = await readdir(root.path);
@@ -69,7 +74,7 @@ async function listCandidates(): Promise<Candidate[]> {
       if (name.startsWith(".")) continue;
       const child = join(root.path, name);
       if (!(await isRealSkillDir(child))) continue;
-      out.push({ name, path: child, source: root.source });
+      out.push({ name, path: child });
     }
   }
   return out;
@@ -78,39 +83,20 @@ async function listCandidates(): Promise<Candidate[]> {
 async function enableSkillOnProfile(
   profileName: string,
   skillName: string,
-  dryRun: boolean,
 ): Promise<void> {
-  if (dryRun) return;
   const cfg = await loadConfig();
-  let profile: Profile;
-  try {
-    profile = await loadProfile(profileName);
-  } catch {
-    profile = {
-      name: profileName,
-      description: `workspace ${profileName}`,
-      skills: {},
-      mcp: {},
-    };
-  }
-  const flags: Record<HarnessId, boolean> = {
-    cursor: false,
-    claude: false,
-    codex: false,
-    pi: false,
-    omp: false,
+  const profile: Profile = await loadProfileIfExists(profileName) ?? {
+    name: profileName,
+    description: `workspace ${profileName}`,
+    skills: {},
+    mcp: {},
   };
-  for (const id of HARNESSES) {
-    flags[id] = cfg.harnesses[id] !== false;
-  }
+  // A captured or explicitly configured skill already has a harness matrix.
+  if (profile.skills[skillName]) return;
   await saveProfile({
     ...profile,
-    skills: { ...profile.skills, [skillName]: flags },
+    skills: { ...profile.skills, [skillName]: cfg.harnesses },
   });
-}
-
-function sourceLabel(source: SkillSource): string {
-  return source === "agents" ? "~/.agents/skills" : `~/${source} skills`;
 }
 
 /**
@@ -137,13 +123,11 @@ export async function syncSharedToActiveProfile(opts?: {
 
   const ops: WorkspaceOp[] = [];
   const added: string[] = [];
-  const conflicts: Array<{ name: string; detail: string }> = [];
+  const conflicts: SyncSharedResult["conflicts"] = [];
+  const vacated: string[] = [];
 
   // Ensure shared agents dir exists (parked empty by default).
   const shared = agentsSkillsPath();
-  if (!existsSync(shared) && !dryRun) {
-    await mkdir(shared, { recursive: true });
-  }
 
   const candidates = await listCandidates();
   const byName = new Map<string, Candidate[]>();
@@ -154,7 +138,6 @@ export async function syncSharedToActiveProfile(opts?: {
   }
 
   const wsRoot = hubWorkspaceSkillsDir(profileName);
-  if (!dryRun) await mkdir(wsRoot, { recursive: true });
 
   for (const [name, group] of [...byName.entries()].sort((a, b) =>
     a[0].localeCompare(b[0]),
@@ -162,93 +145,83 @@ export async function syncSharedToActiveProfile(opts?: {
     const owners = await findSkillOwners(name);
     const inActive = owners.profiles.includes(profileName);
     const others = owners.profiles.filter((p) => p !== profileName);
+    const paths = group.map((c) => c.path);
+    const dest = join(wsRoot, name);
 
     if (others.length || (owners.library && !inActive)) {
       const detail = [
-        ...others.map((p) => `profile:${p}`),
-        ...(owners.library ? ["library"] : []),
+        ...others.map((p) => join(hubWorkspaceSkillsDir(p), name)),
+        ...(owners.library ? [join(hubLibrarySkillsDir(), name)] : []),
+        ...paths,
       ].join(", ");
-      conflicts.push({ name, detail });
-      const where = group.map((g) => sourceLabel(g.source)).join(", ");
+      conflicts.push({ name, detail, paths });
       ops.push({
         action: "sync-external",
         status: "skipped",
-        detail: `conflict ${name} (${detail}) — left in ${where}`,
+        detail: `conflict: kept ${detail}`,
       });
-      continue;
-    }
-
-    if (inActive) {
-      for (const c of group) {
-        if (dryRun) {
-          ops.push({
-            action: "sync-external",
-            status: "planned",
-            detail: `would drop duplicate ${c.path} (already in ${profileName})`,
-          });
-        } else {
-          await rm(c.path, { recursive: true, force: true });
-          ops.push({
-            action: "sync-external",
-            status: "ok",
-            detail: `dropped duplicate ${name} from ${sourceLabel(c.source)}`,
-          });
-        }
-      }
       continue;
     }
 
     const [primary, ...rest] = group;
     if (!primary) continue;
-    const dest = join(wsRoot, name);
+    const keep = inActive ? dest : primary.path;
+    const duplicates = inActive ? group : rest;
+    let conflict = false;
+    for (const c of duplicates) {
+      if (!(await isDuplicateSkill(keep, c.path))) {
+        const detail = `conflicting packages kept in place: ${[...new Set([keep, ...paths])].join(", ")}`;
+        conflicts.push({ name, detail, paths });
+        ops.push({ action: "sync-external", status: "skipped", detail });
+        conflict = true;
+        break;
+      }
+    }
+    if (conflict) continue;
 
-    if (dryRun) {
-      ops.push({
-        action: "sync-external",
-        status: "planned",
-        detail: `would move ${primary.path} → ${dest}`,
-      });
-      for (const c of rest) {
-        ops.push({
-          action: "sync-external",
-          status: "planned",
-          detail: `would drop extra copy ${c.path}`,
-        });
+    if (!inActive) {
+      if (!dryRun) {
+        await mkdir(wsRoot, { recursive: true });
+        await enableSkillOnProfile(profileName, name);
+        await rename(primary.path, dest);
       }
       added.push(name);
-      continue;
+      vacated.push(primary.path);
+      ops.push({
+        action: "sync-external",
+        status: dryRun ? "planned" : "ok",
+        detail: `${dryRun ? "would move" : "moved"} ${primary.path} → ${dest}`,
+      });
     }
-
-    await rename(primary.path, dest);
-    await enableSkillOnProfile(profileName, name, false);
-    added.push(name);
-    ops.push({
-      action: "sync-external",
-      status: "ok",
-      detail: `moved ${name} from ${sourceLabel(primary.source)} → workspace ${profileName}`,
-    });
-    for (const c of rest) {
-      if (existsSync(c.path)) {
+    for (const c of duplicates) {
+      if (!dryRun) {
+        if (!(await isDuplicateSkill(dest, c.path))) {
+          const detail = `package changed during sync: ${dest}, ${c.path}`;
+          conflicts.push({ name, detail, paths: [c.path] });
+          ops.push({ action: "sync-external", status: "skipped", detail });
+          continue;
+        }
         await rm(c.path, { recursive: true, force: true });
-        ops.push({
-          action: "sync-external",
-          status: "ok",
-          detail: `dropped extra copy from ${sourceLabel(c.source)}`,
-        });
       }
+      vacated.push(c.path);
+      ops.push({
+        action: "sync-external",
+        status: dryRun ? "planned" : "ok",
+        detail: `${dryRun ? "would drop" : "dropped"} identical copy ${c.path}`,
+      });
     }
   }
 
   // Park ~/.agents/skills when no conflicting skills remain there.
-  const agentsLeft = existsSync(shared)
-    ? (await readdir(shared)).filter((n) => !n.startsWith("."))
+  const agentsLeft = existsSync(shared) && (await lstat(shared)).isDirectory()
+    ? (await readdir(shared)).filter((n) => !n.startsWith(".") && !vacated.includes(join(shared, n)))
     : [];
   let agentsSkillLeft = 0;
   for (const n of agentsLeft) {
     if (await isRealSkillDir(join(shared, n))) agentsSkillLeft++;
   }
   if (agentsSkillLeft === 0) {
-    const parked = await ensureSharedParked(dryRun);
+    const parked = await ensureSharedParked(dryRun, new Set(vacated));
     ops.push(parked);
   } else {
     ops.push({
@@ -258,7 +231,7 @@ export async function syncSharedToActiveProfile(opts?: {
     });
   }
 
-  return { ops, added, conflicts, profileName };
+  return { ops, added, conflicts, vacated, profileName };
 }
 
 export function formatSyncSharedResult(r: SyncSharedResult): string {
@@ -290,7 +263,7 @@ export async function watchSharedSkills(opts: {
   onError?: (err: unknown) => void;
   profileName?: string;
 }): Promise<void> {
-  const roots = externalSkillRoots();
+  const roots = await externalSkillRoots();
   for (const r of roots) {
     await mkdir(r.path, { recursive: true });
   }
@@ -310,10 +283,9 @@ export async function watchSharedSkills(opts: {
       const result = await syncSharedToActiveProfile({
         profileName: opts.profileName,
       });
-      opts.onSync?.(result);
+      await opts.onSync?.(result);
     } catch (err) {
-      if (err instanceof NameConflictError) opts.onError?.(err);
-      else opts.onError?.(err);
+      opts.onError?.(err);
     } finally {
       running = false;
       if (pending) {

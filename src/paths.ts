@@ -124,6 +124,8 @@ export function harnessSkillDir(id: HarnessId): string {
       return join(h, ".codex", "skills");
     case "pi":
       return join(h, ".pi", "agent", "skills");
+    case "antigravity":
+      return join(h, ".gemini", "config", "skills");
     case "omp":
       return join(h, ".omp", "agent", "skills");
   }
@@ -156,6 +158,11 @@ export function harnessPaths(id: HarnessId): {
       return {
         skills: [harnessSkillDir("pi"), hubLibrarySkillsDir()],
         mcpFiles: [join(h, ".pi", "agent", "mcp.json")],
+      };
+    case "antigravity":
+      return {
+        skills: [harnessSkillDir("antigravity"), hubLibrarySkillsDir()],
+        mcpFiles: [join(h, ".gemini", "config", "mcp_config.json")],
       };
     case "omp":
       return {

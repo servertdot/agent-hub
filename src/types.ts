@@ -1,12 +1,12 @@
 import { z } from "zod";
 
-export const HARNESSES = ["cursor", "claude", "codex", "pi", "omp"] as const;
+export const HARNESSES = ["cursor", "claude", "codex", "pi", "omp", "antigravity"] as const;
 export type HarnessId = (typeof HARNESSES)[number];
 
-export const ResourceKind = z.enum(["skill", "mcp"]);
+export const ResourceKind = z.enum(["skill", "mcp", "plugin"]);
 export type ResourceKind = z.infer<typeof ResourceKind>;
 
-export const HarnessFlags = z.record(z.enum(HARNESSES), z.boolean());
+export const HarnessFlags = z.record(z.enum(HARNESSES), z.boolean().default(false));
 export type HarnessFlags = z.infer<typeof HarnessFlags>;
 
 export const ProfileSchema = z.object({
@@ -14,6 +14,7 @@ export const ProfileSchema = z.object({
   description: z.string().optional(),
   skills: z.record(z.string(), HarnessFlags).default({}),
   mcp: z.record(z.string(), HarnessFlags).default({}),
+  plugins: z.record(z.string(), z.partialRecord(z.enum(HARNESSES), z.boolean())).optional(),
 });
 export type Profile = z.infer<typeof ProfileSchema>;
 
@@ -25,6 +26,7 @@ export const HubConfigSchema = z.object({
       codex: z.boolean().default(true),
       pi: z.boolean().default(true),
       omp: z.boolean().default(true),
+      antigravity: z.boolean().default(false),
     })
     .default({
       cursor: true,
@@ -32,6 +34,7 @@ export const HubConfigSchema = z.object({
       codex: true,
       pi: true,
       omp: true,
+      antigravity: false,
     }),
   catalog: z
     .object({
@@ -57,6 +60,17 @@ export const McpCatalogSchema = z.object({
   mcpServers: z.record(z.string(), McpServerSchema).default({}),
 });
 export type McpCatalog = z.infer<typeof McpCatalogSchema>;
+
+/** A snapshot may capture enablement alone when the live clients have
+ * different connection settings or credentials that should stay in place. */
+export const WorkspaceMcpServerSchema = McpServerSchema.extend({
+  preserveHarnessSettings: z.literal(true).optional(),
+});
+export type WorkspaceMcpServer = z.infer<typeof WorkspaceMcpServerSchema>;
+export const WorkspaceMcpCatalogSchema = McpCatalogSchema.extend({
+  mcpServers: z.record(z.string(), WorkspaceMcpServerSchema).default({}),
+});
+export type WorkspaceMcpCatalog = z.infer<typeof WorkspaceMcpCatalogSchema>;
 
 export type OpResult = {
   harness: HarnessId;
@@ -85,6 +99,8 @@ export type MatrixRow = {
   flags: Partial<Record<HarnessId, boolean>>;
   /** Live discovery hint (path or source). */
   basis?: string;
+  /** Plugin-provided skills are read-only and inherit this plugin state. */
+  plugin?: string;
   /** Startup token estimate (ceil(chars/4) or MCP flat). */
   tokens?: number;
   chars?: number;

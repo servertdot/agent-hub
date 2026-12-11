@@ -3,13 +3,16 @@ import {
   lstat,
   mkdir,
   readdir,
+  realpath,
   rename,
   rm,
   symlink,
   unlink,
 } from "node:fs/promises";
+import { skillImportHarnesses } from "./config.ts";
 import { basename, join } from "node:path";
 import { existsSync } from "node:fs";
+import { copySkillPackage, isDuplicateSkill, replaceSkillSymlink } from "./skill-contents.ts";
 import { listSkillDirs } from "./adapters/fs-skills.ts";
 import type { OpResult, Profile } from "./types.ts";
 import { HARNESSES, type HarnessId } from "./types.ts";
@@ -27,6 +30,7 @@ export type WorkspaceOp = {
   action: string;
   status: "ok" | "planned" | "skipped" | "error";
   detail?: string;
+  unchanged?: boolean;
 };
 
 function skillHasAnyHarness(flags: Partial<Record<HarnessId, boolean>>): boolean {
@@ -39,9 +43,11 @@ async function ensureDir(path: string): Promise<void> {
 
 /** True if path exists and is a symlink. */
 async function isSymlink(path: string): Promise<boolean> {
-  if (!existsSync(path)) return false;
-  const st = await lstat(path);
-  return st.isSymbolicLink();
+  const st = await lstat(path).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return undefined;
+  });
+  return st?.isSymbolicLink() === true;
 }
 
 /** True if path exists as a real directory (not a symlink). */
@@ -62,10 +68,14 @@ export async function absorbSkillIntoLibrary(
 ): Promise<WorkspaceOp> {
   const dest = join(hubLibrarySkillsDir(), name);
   if (existsSync(dest)) {
+    if (!(await isDuplicateSkill(dest, sourcePath))) {
+      return { action: "library-absorb", status: "skipped", detail: `conflict: kept ${sourcePath} and ${dest}` };
+    }
+    if (!dryRun) await rm(sourcePath, { recursive: true });
     return {
       action: "library-absorb",
-      status: "ok",
-      detail: `${name} already in library`,
+      status: dryRun ? "planned" : "ok",
+      detail: `${dryRun ? "would drop" : "dropped"} identical copy ${sourcePath}`,
     };
   }
   if (dryRun) {
@@ -100,90 +110,85 @@ export async function migrateSkillsToLibrary(opts?: {
   const skipShared = opts?.skipShared ?? false;
   const skipHarness = opts?.skipHarness ?? false;
   const ops: WorkspaceOp[] = [];
-  await ensureDir(hubLibrarySkillsDir());
-  await ensureDir(hubWorkspacesDir());
+  if (!dryRun) {
+    await ensureDir(hubLibrarySkillsDir());
+    await ensureDir(hubWorkspacesDir());
+  }
 
-  if (!skipShared) {
-    const shared = agentsSkillsPath();
-    if (await isRealDir(shared)) {
-      const entries = await readdir(shared);
-      for (const name of entries) {
-        if (name.startsWith(".")) continue;
-        const child = join(shared, name);
-        if (!(await isRealDir(child))) continue;
-        const skillMd = join(child, "SKILL.md");
-        if (!existsSync(skillMd)) continue;
-        ops.push(await absorbSkillIntoLibrary(name, child, dryRun));
-      }
-      if (!dryRun) {
-        const left = (await readdir(shared)).filter((n) => !n.startsWith("."));
-        if (left.length === 0) {
-          // empty
-        } else {
-          const parked = `${shared}.hub-parked-${Date.now()}`;
-          await rename(shared, parked);
-          await ensureDir(shared);
-          ops.push({
-            action: "park-shared",
-            status: "ok",
-            detail: `renamed leftover ${shared} → ${parked}; recreated empty`,
-          });
-        }
-      } else {
-        ops.push({
-          action: "park-shared",
-          status: "planned",
-          detail: `would empty/park ${shared}`,
-        });
-      }
-    } else if (!existsSync(shared)) {
-      if (!dryRun) await ensureDir(shared);
-      ops.push({
-        action: "park-shared",
-        status: dryRun ? "planned" : "ok",
-        detail: dryRun
-          ? `would create empty ${shared}`
-          : `created empty ${shared}`,
+  const shared = agentsSkillsPath();
+  const roots = [
+    ...(skipShared ? [] : [shared]),
+    ...(skipHarness ? [] : (await skillImportHarnesses()).map(harnessSkillDir)),
+  ];
+  type Entry = { path: string; real: string; movable: boolean; shared: boolean };
+  const groups = new Map<string, Entry[]>();
+  for (const root of roots) {
+    const linkedRoot = await isSymlink(root);
+    for (const ref of await listSkillDirs([root], "migration")) {
+      const group = groups.get(ref.name) ?? [];
+      group.push({
+        path: ref.path,
+        real: await realpath(ref.path),
+        movable: !linkedRoot && await isRealDir(ref.path),
+        shared: root === shared,
       });
+      groups.set(ref.name, group);
     }
   }
 
-  if (!skipHarness) {
-    for (const id of HARNESSES) {
-      const dir = harnessSkillDir(id);
-      if (!(await isRealDir(dir))) continue;
-      const entries = await readdir(dir);
-      for (const name of entries) {
-        if (name.startsWith(".")) continue;
-        const child = join(dir, name);
-        if (!(await isRealDir(child))) continue;
-        if (!existsSync(join(child, "SKILL.md"))) continue;
-        const lib = join(hubLibrarySkillsDir(), name);
-        if (!existsSync(lib)) {
-          ops.push(await absorbSkillIntoLibrary(name, child, dryRun));
-        } else if (dryRun) {
-          ops.push({
-            action: "library-absorb",
-            status: "planned",
-            detail: `would rm duplicate ${id}/${name} (library has it)`,
-          });
-        } else {
-          await rm(child, { recursive: true, force: true });
-          ops.push({
-            action: "library-absorb",
-            status: "ok",
-            detail: `removed duplicate ${id}/${name} (library has it)`,
-          });
-        }
+  let sharedConflict = false;
+  const vacated = new Set<string>();
+  for (const [name, group] of groups) {
+    const primary = group.find((item) => item.movable) ?? group.find((item) => item.shared);
+    if (!primary) continue; // Private harness symlinks remain visible in place.
+    const library = join(hubLibrarySkillsDir(), name);
+    const inLibrary = existsSync(library);
+    const keep = inLibrary ? await realpath(library) : primary.real;
+    let conflict = false;
+    for (const item of group) {
+      if (keep !== item.real && !(await isDuplicateSkill(keep, item.real))) {
+        const paths = [...(inLibrary ? [library] : []), ...group.map((c) => c.path)];
+        ops.push({ action: "library-absorb", status: "skipped", detail: `conflict: kept ${paths.join(", ")}` });
+        if (group.some((c) => c.shared)) sharedConflict = true;
+        conflict = true;
+        break;
       }
     }
-  }
+    if (conflict) continue;
 
+    if (!inLibrary) {
+      if (primary.movable) {
+        ops.push(await absorbSkillIntoLibrary(name, primary.path, dryRun));
+        vacated.add(primary.path);
+      } else {
+        // Parking the shared link must leave its external target intact.
+        if (!dryRun) await copySkillPackage(primary.real, library);
+        ops.push({ action: "library-absorb", status: dryRun ? "planned" : "ok",
+          detail: `${dryRun ? "would copy" : "copied"} ${primary.real} → ${library}` });
+      }
+    }
+
+    for (const item of group) {
+      if (!item.movable || (!inLibrary && item.real === primary.real) || (inLibrary && item.real === keep)) continue;
+      if (dryRun) {
+        ops.push({ action: "library-absorb", status: "planned", detail: `would drop identical copy ${item.path}` });
+      } else {
+        const op = await absorbSkillIntoLibrary(name, item.path, false);
+        ops.push(op);
+        if (op.status === "skipped") {
+          if (item.shared) sharedConflict = true;
+          continue;
+        }
+      }
+      vacated.add(item.path);
+    }
+  }
+  if (!skipShared && !sharedConflict) ops.push(await ensureSharedParked(dryRun, vacated));
   return ops;
 }
 
 /** Ensure ~/.agents/skills is an empty real directory (no leaked shared pool). */
-export async function ensureSharedParked(dryRun: boolean): Promise<WorkspaceOp> {
+export async function ensureSharedParked(dryRun: boolean, vacated: ReadonlySet<string> = new Set()): Promise<WorkspaceOp> {
   const shared = agentsSkillsPath();
   if (await isSymlink(shared)) {
     if (dryRun) {
@@ -202,12 +207,19 @@ export async function ensureSharedParked(dryRun: boolean): Promise<WorkspaceOp> 
     };
   }
   if (await isRealDir(shared)) {
-    const entries = (await readdir(shared)).filter((n) => !n.startsWith("."));
+    const entries = (await readdir(shared)).filter((n) => !n.startsWith(".") && !vacated.has(join(shared, n)));
+    for (const name of entries) {
+      const path = join(shared, name);
+      if (await isRealDir(path) && existsSync(join(path, "SKILL.md"))) {
+        return { action: "park-shared", status: "skipped", detail: `kept skill in place: ${path}` };
+      }
+    }
     if (entries.length === 0) {
       return {
         action: "park-shared",
         status: "ok",
         detail: `${shared} already empty`,
+          unchanged: true,
       };
     }
     // Non-empty real dir should have been migrated; force park.
@@ -243,15 +255,16 @@ export async function ensureSharedParked(dryRun: boolean): Promise<WorkspaceOp> 
 export async function syncWorkspace(
   profile: Profile,
   dryRun: boolean,
+  incoming: ReadonlySet<string> = new Set(),
 ): Promise<WorkspaceOp[]> {
   const ops: WorkspaceOp[] = [];
   const ws = hubWorkspaceSkillsDir(profile.name);
-  if (!dryRun) await ensureDir(ws);
-  else {
+  if (!existsSync(ws) && !incoming.size) {
+    if (!dryRun) await ensureDir(ws);
     ops.push({
       action: "workspace-dir",
-      status: "planned",
-      detail: `would ensure ${ws}`,
+      status: dryRun ? "planned" : "ok",
+      detail: `${dryRun ? "would create" : "created"} ${ws}`,
     });
   }
 
@@ -265,11 +278,12 @@ export async function syncWorkspace(
     const lib = join(hubLibrarySkillsDir(), name);
     const dest = join(ws, name);
     // Profile-private real copy (from skill install) — already present.
-    if (existsSync(dest)) {
+    if (existsSync(dest) || incoming.has(name)) {
       if (await isSymlink(dest)) {
         ops.push({
           action: "workspace-link",
           status: "ok",
+          unchanged: true,
           detail: `${name} already linked`,
         });
         continue;
@@ -277,11 +291,12 @@ export async function syncWorkspace(
       ops.push({
         action: "workspace-link",
         status: "ok",
+        unchanged: true,
         detail: `${name}: profile-private package in workspace`,
       });
       continue;
     }
-    if (!existsSync(lib)) {
+    if (!existsSync(join(lib, "SKILL.md"))) {
       ops.push({
         action: "workspace-link",
         status: "skipped",
@@ -297,7 +312,8 @@ export async function syncWorkspace(
       });
       continue;
     }
-    await symlink(lib, dest);
+    if (await isSymlink(dest)) await replaceSkillSymlink(dest, lib);
+    else await symlink(lib, dest);
     ops.push({
       action: "workspace-link",
       status: "ok",
@@ -548,12 +564,9 @@ export function workspaceOpsAsResults(
     harness,
     kind: "skill" as const,
     name: "_workspace",
-    action:
-      o.status === "planned"
-        ? ("would-enable" as const)
-        : o.action.includes("unlink") || o.action.includes("park")
-          ? ("disable" as const)
-          : ("enable" as const),
+    action: o.unchanged ? "noop" : o.action.includes("unlink") || o.action.includes("park")
+      ? (o.status === "planned" ? "would-disable" : "disable")
+      : (o.status === "planned" ? "would-enable" : "enable"),
     status: o.status,
     detail: `${o.action}${o.detail ? `: ${o.detail}` : ""}`,
   }));
@@ -670,12 +683,7 @@ export async function copySkillsBetweenProfiles(opts: {
       }
     }
     if (!linked) {
-      const lib = join(hubLibrarySkillsDir(), name);
-      if (existsSync(join(lib, "SKILL.md"))) {
-        await symlink(lib, toPath);
-      } else {
-        await cp(fromPath, toPath, { recursive: true });
-      }
+      await copySkillPackage(fromPath, toPath);
     }
 
     const flags = fromProfile.skills[name] ?? {
@@ -684,6 +692,7 @@ export async function copySkillsBetweenProfiles(opts: {
       codex: true,
       pi: true,
       omp: true,
+      antigravity: true,
     };
     toProfile = {
       ...toProfile,

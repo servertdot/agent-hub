@@ -8,7 +8,10 @@ CLI + TUI to manage **skills** and **MCP servers** across:
 | Claude Code | `~/.claude/skills` | `~/.claude.json` |
 | Codex | `~/.codex/skills` | `~/.codex/config.toml` |
 | pi | `~/.pi/agent/skills` | `~/.pi/agent/mcp.json` |
+| Antigravity | `~/.gemini/config/skills` | `~/.gemini/config/mcp_config.json` |
 | OMP | `~/.omp/agent/skills` | `~/.omp/agent/mcp.json` |
+
+Enable Antigravity in the TUI’s Harnesses tab and press `w` to save. It is off by default for existing profiles and new installations.
 
 ## Model: profile = workspace
 
@@ -16,8 +19,9 @@ A **profile** is an active **workspace**. Switching profile changes which skills
 
 ```text
 ~/.agent-hub/
-  library/skills/           # all skill packages (SoT contents)
-  workspaces/<profile>/skills/  # subset for this profile (symlinks → library)
+  library/skills/               # migrated packages and orphans
+  workspaces/<profile>/skills/  # private packages and links to library packages
+  workspaces/<profile>/mcp.yaml # workspace MCP definitions
   profiles/<profile>.yaml   # per-harness enable matrix
   catalog/mcp.yaml
   state.json                # active profile
@@ -51,15 +55,24 @@ agent-hub skill install agent-hub --apply
 
 ## Install
 
+Requires Node.js 22+ (or Bun). Installs `agent-hub` and `ahub` commands:
+
+```bash
+npm install -g ahub-cli
+# or: bun add -g ahub-cli
+# or run without global install: npx ahub-cli status
+```
+
+From source (development):
+
 ```bash
 git clone git@github.com:servertdot/agent-hub.git
 cd agent-hub
 bun install
-bun link          # puts `agent-hub` / `ahub` on PATH via bun
-# or: bun run src/cli.ts …
+bun run build
+bun link          # puts `agent-hub` / `ahub` on PATH
+# or: bun run dev -- status
 ```
-
-Requires Node 22+ or Bun.
 
 ## Quick start
 
@@ -72,7 +85,7 @@ agent-hub cost                 # biggest startup costs first
 agent-hub import-mcp           # fill catalog/mcp.yaml from Cursor/Claude/OMP JSON
 agent-hub scrub-catalog        # replace pasted secrets with $ENV refs
 agent-hub scrub-harnesses --write
-agent-hub profile save stable  # capture current discovery into a profile
+agent-hub profile save stable  # snapshot skills, MCP servers and Claude user plugins
 agent-hub profile seed-lab     # clone stable → lab + omp extras
 agent-hub diff lab             # dry-run (hides noops; -v for full)
 agent-hub apply lab            # activate workspace + project to harnesses
@@ -86,6 +99,8 @@ agent-hub sync --apply
 agent-hub watch                # auto-sync ~/.agents/skills into active profile
 agent-hub mcp install ./server.yaml --name fff --apply
 agent-hub mcp remove fff --apply
+agent-hub mcp copy fff --from stable --to lab --apply
+agent-hub mcp copy --all --from stable --to lab --apply
 agent-hub tui                  # Ink matrix on a TTY
 agent-hub tui --menu           # numbered fallback (also used without TTY)
 agent-hub tui --dry-run
@@ -128,26 +143,28 @@ mcp:
     omp: false
 ```
 
-Only keys you set are applied. Omitted harness cells are left alone.
+On each enabled harness, apply keeps the skills and MCP servers marked `true` and prunes extra live entries. A fully disabled private skill stays in its workspace for reuse.
 
-Skill with **all harnesses false** → removed from workspace and from harness dirs on apply.
+**Switching profiles.** `diff lab` previews the same workspace sources, incoming skills and MCP settings as `apply lab`. If both profiles enable a skill with the same name, the harness link switches to the selected workspace. A workspace MCP definition updates the connection fields, including removed arguments, environment variables and headers. Harness-specific options stay in place. For names without a workspace definition, apply uses the global catalog.
+
+**Saving a snapshot.** The first migration records which enabled harnesses had each skill before moving it to the library. This record lasts until the first apply. `profile save` combines it with current installations, copies private skill packages as needed, and records Claude plugins in `plugins`. Skills supplied by a plugin follow its state. When live MCP definitions agree, the snapshot can restore that definition after another workspace changes it. If definitions differ between harnesses or the snapshot detects literal credentials, a fresh profile captures their enable flags and leaves their settings in the harness files. The workspace catalog marks these entries with `preserveHarnessSettings: true`.
 
 ## TUI (agent-toggle flavoured)
 
 - `●` live / `○` off / `-` unknown
 - `+` / `-` before glyph = staged change
 - Tab toggles focused cell; ←→ moves harness column; ↑↓ rows
-- Top tabs: **Skills** | **MCP** | **Harnesses** (`t` / `1` / `2` / `3`)
-- Selecting a profile in the sidebar **loads** it for editing — it does **not** apply
+- Top tabs are **Skills**, **MCP**, **Plugins** and **Harnesses**. Use `t` to cycle or `1`–`4` to jump.
+- In the sidebar, `●` marks the active profile, `✎` the profile being edited and `*` a draft. Each profile retains its unsaved edits as you switch during the session. The numbered menu shows the same states with text labels.
 - Enter applies (save profile + workspace sync + harness projection); Esc cancels
-- `w` saves profile YAML only
-- `c` copy focused skill / `C` copy all visible skills → pick target profile in sidebar (Enter)
+- `w` saves the open profile and any hub-wide harness setting changes. Other drafts stay in memory until you save them or exit.
+- `c` copy focused skill/MCP / `C` copy all visible on that tab → pick target profile in sidebar (Enter)
 
 ## Safety
 
-- Disabling a skill removes harness symlinks; real dirs are **moved into the library** (never deleted blindly)
+- Sync and migration compare whole skill packages, including nested files and symlinks, before dropping identical copies. If packages differ, the report lists their paths and leaves both versions in place. Resolve the differences and rerun `sync --apply`.
 - Shared `~/.agents/skills` is emptied/parked on migrate/apply so profiles cannot leak
-- MCP edits merge into existing JSON; Codex TOML flips `enabled` and keeps subtables
+- MCP edits preserve unrelated JSON settings, TOML tables and harness-specific options.
 - Prefer `$ENV_NAME` in MCP configs — do not commit secrets
 - Always `diff` / `tui --dry-run` before the first real apply
 
@@ -162,3 +179,17 @@ Skill with **all harnesses false** → removed from workspace and from harness d
 ## License
 
 MIT
+
+### Claude Code plugins
+
+The Plugins tab and `agent-hub discover` show Claude Code user-scope installations. Select the Claude column to set each plugin for a workspace, then save and apply it. A profile may also contain:
+
+```yaml
+plugins:
+  my-plugin@marketplace:
+    claude: true
+```
+
+Applying a profile disables user-scope plugins absent from it; existing profiles without `plugins` therefore disable them too. Use `agent-hub diff <profile>` to preview changes. Agent Hub changes `enabledPlugins` in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and leaves the installation and cache intact. Install plugins with Claude Code first. Project, local, managed, and session settings can override user settings; Agent Hub does not manage those scopes. Reload or restart Claude Code if needed to pick up changes. Plugin token costs are not estimated.
+
+The Skills tab also lists skills found inside installed user-scope Claude plugins, marked `inherited` with their plugin as the source. Their state follows the plugin in the selected workspace (including staged changes); they cannot be toggled or copied independently. Discovery covers the plugin’s default `skills/` directory and paths in its plugin manifest. Project-scoped plugins and marketplace-only component declarations are not included.

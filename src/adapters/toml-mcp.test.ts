@@ -3,6 +3,8 @@ import {
   findMcpBlock,
   isMcpEnabledInBlock,
   listTomlMcp,
+  readTomlMcpServers,
+  renderTomlMcpBlock,
   setEnabledInBlock,
 } from "./toml-mcp.ts";
 
@@ -61,4 +63,16 @@ describe("toml-mcp", () => {
     expect(list.find((x) => x.name === "pencil")!.enabled).toBe(false);
     expect(list.find((x) => x.name === "fff")!.enabled).toBe(true);
   });
+});
+
+test("Codex inherits same-name references and keeps literal env values", () => {
+  const block = renderTomlMcpBlock("example", {
+    command: "example",
+    env: { TOKEN: "$TOKEN", OTHER: "${OTHER}", THIRD: "${env:THIRD}", MODE: "local" },
+  });
+  expect(readTomlMcpServers(block).example).toMatchObject({
+    env_vars: ["TOKEN", "OTHER", "THIRD"],
+    env: { MODE: "local" },
+  });
+  expect(block).not.toContain("$");
 });

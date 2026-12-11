@@ -40,10 +40,11 @@ describe("main tab hit testing", () => {
     const { tabs } = kindSectionHits(counts);
     const skill = mainTabChrome("skill", 0, 12);
     const mcp = mainTabChrome("mcp", 1, 3);
-    const harness = mainTabChrome("harness", 2, 5);
+    const plugin = mainTabChrome("plugin", 2, 0);
+    const harness = mainTabChrome("harness", 3, 5);
     const bulkW = kindBulkOnChrome().length + kindBulkOffChrome().length;
     const mcpStart = skill.length + bulkW;
-    const harnessStart = mcpStart + mcp.length + bulkW;
+    const harnessStart = mcpStart + mcp.length + bulkW + plugin.length + bulkW;
 
     expect(tabs[0]).toEqual({
       tab: "skill",
@@ -55,7 +56,7 @@ describe("main tab hit testing", () => {
       startCol: mcpStart,
       endCol: mcpStart + mcp.length,
     });
-    expect(tabs[2]).toEqual({
+    expect(tabs[3]).toEqual({
       tab: "harness",
       startCol: harnessStart,
       endCol: harnessStart + harness.length,
@@ -90,7 +91,7 @@ describe("main tab hit testing", () => {
       startCol: 0,
       endCol: skillTab.length,
     });
-    expect(bulk).toHaveLength(4);
+    expect(bulk).toHaveLength(6);
     expect(bulk[0]).toEqual({
       kind: "skill",
       enabled: true,

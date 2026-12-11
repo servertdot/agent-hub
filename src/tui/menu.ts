@@ -2,7 +2,7 @@ import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import type { HarnessId, MatrixRow, Profile } from "../types.ts";
 import { HARNESSES } from "../types.ts";
-import { loadProfile, saveConfig, saveProfile } from "../config.ts";
+import { loadProfile, loadProfileIfExists, saveConfig, saveProfile } from "../config.ts";
 import { formatTok, liveTokenTotal } from "../cost.ts";
 import {
   buildFullProfile,
@@ -33,6 +33,7 @@ import { glyphs } from "./theme.ts";
  * toggle hub harnesses, save / apply.
  */
 export async function runNumberedMenu(opts: {
+  activeProfileName?: string;
   rows: MatrixRow[];
   profileName?: string;
   profile?: Profile;
@@ -41,6 +42,7 @@ export async function runNumberedMenu(opts: {
   dryRun?: boolean;
 }): Promise<TuiResult> {
   const {
+    activeProfileName,
     rows,
     profileName = "tui-session",
     profile,
@@ -84,14 +86,14 @@ export async function runNumberedMenu(opts: {
       const dirty = state.staged.size > 0 || harnessDirty ? "*" : "";
 
       output.write(
-        `\nagent-hub menu  profile:${state.profileName}${dirty}  ${mainTabLabel(state.mainTab)} · ${
+        `\nagent-hub menu  active: ${activeProfileName ?? "(none)"}  editing: ${state.profileName}${dirty}  ${mainTabLabel(state.mainTab)} · ${
           state.mainTab === "harness"
             ? `${countEnabledHarnesses(state.harnessEnabled)}/${HARNESSES.length} harnesses`
             : `${shown.length} shown · ~${formatTok(liveTok)} tok · ${state.staged.size} staged`
         }${dryRun ? " · dry-run" : ""}\n`,
       );
       output.write(
-        `  [1:Skills (${counts.skill})] [2:MCP (${counts.mcp})] [3:Harnesses (${countEnabledHarnesses(state.harnessEnabled)})]  sort=${state.sort}  filter=${state.query || "(none)"}  col=${cols[col] ?? "-"}\n`,
+        `  [1:Skills (${counts.skill})] [2:MCP (${counts.mcp})] [3:Plugins (${counts.plugin})] [4:Harnesses (${countEnabledHarnesses(state.harnessEnabled)})]  sort=${state.sort}  filter=${state.query || "(none)"}  col=${cols[col] ?? "-"}\n`,
       );
 
       if (state.mainTab === "harness") {
@@ -124,7 +126,7 @@ export async function runNumberedMenu(opts: {
             .join("");
           const tok = formatTok(row.tokens ?? 0).padStart(5);
           output.write(
-            `  ${String(i + 1).padStart(3)}  ${row.name.padEnd(28).slice(0, 28)} ${tok} ${cells}\n`,
+            `  ${String(i + 1).padStart(3)}  ${row.name.padEnd(28).slice(0, 28)} ${tok} ${cells}${row.plugin ? `  inherited · ${row.plugin}` : ""}\n`,
           );
         }
         if (shown.length > 40) {
@@ -133,7 +135,7 @@ export async function runNumberedMenu(opts: {
       }
 
       output.write(
-        "  n <#> toggle · e/d all · p [name] profile · w save · t/1/2/3 tabs · h col · s sort · /q filter · a apply · q quit\n> ",
+        "  n <#> toggle · e/d all · p [name] profile · w save · t/1/2/3/4 tabs · h col · s sort · /q filter · a apply · q quit\n> ",
       );
 
       const line = (await rl.question("")).trim();
@@ -147,7 +149,7 @@ export async function runNumberedMenu(opts: {
             savedHarness = { ...state.harnessEnabled };
           }
         }
-        return { action: "apply", profile: built, dryRun };
+        return { action: "apply", profile: built, dryRun, harnesses: state.harnessEnabled };
       }
       if (line === "w") {
         const built = buildFullProfile(state);
@@ -171,7 +173,10 @@ export async function runNumberedMenu(opts: {
       if (line === "p" || line.startsWith("p ")) {
         const arg = line === "p" ? "" : line.slice(2).trim();
         if (!arg) {
-          output.write(`profiles: ${names.join(", ") || "(none)"}\n`);
+          for (const name of names) {
+            const labels = [name === activeProfileName && "active", name === state.profileName && "editing", state.drafts?.has(name) && "draft"].filter(Boolean);
+            output.write(`  ${name}${labels.length ? " (" + labels.join(", ") + ")" : ""}\n`);
+          }
           output.write("use: p <name>  or  p new <name>\n");
           continue;
         }
@@ -179,6 +184,10 @@ export async function runNumberedMenu(opts: {
           const name = arg.slice(4).trim();
           if (!name) {
             output.write("usage: p new <name>\n");
+            continue;
+          }
+          if (names.includes(name)) {
+            output.write(`profile ${name} already exists\n`);
             continue;
           }
           state = newProfileIntoState(state, name);
@@ -191,7 +200,9 @@ export async function runNumberedMenu(opts: {
           continue;
         }
         try {
-          const loaded = await loadProfile(arg);
+          const loaded = !profile && arg === profileName
+            ? await loadProfileIfExists(arg) ?? arg
+            : await loadProfile(arg);
           const { discoverMatrix } = await import("../discover.ts");
           const nextRows = await discoverMatrix({ profileName: arg });
           state = loadProfileIntoState(state, loaded, nextRows);
@@ -205,15 +216,15 @@ export async function runNumberedMenu(opts: {
         }
         continue;
       }
-      if (line === "t" || line === "1" || line === "2" || line === "3") {
+      if (line === "t" || line === "1" || line === "2" || line === "3" || line === "4") {
         const next =
           line === "1"
             ? "skill"
             : line === "2"
               ? "mcp"
               : line === "3"
-                ? "harness"
-                : cycleMainTab(state.mainTab);
+                ? "plugin"
+                : line === "4" ? "harness" : cycleMainTab(state.mainTab);
         state = { ...state, mainTab: next, cursor: 0 };
         col = 0;
         continue;
@@ -231,6 +242,7 @@ export async function runNumberedMenu(opts: {
                   codex: false,
                   pi: false,
                   omp: false,
+                  antigravity: false,
                 }),
           };
           output.write(
@@ -283,6 +295,10 @@ export async function runNumberedMenu(opts: {
         const row = page[idx];
         if (!row) {
           output.write("out of range\n");
+          continue;
+        }
+        if (row.plugin) {
+          output.write(`inherited from ${row.plugin}; manage it in Plugins\n`);
           continue;
         }
         const harness = cols[col];

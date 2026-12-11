@@ -10,11 +10,7 @@ describe("secrets", () => {
   test("detects common secret shapes", () => {
     expect(looksLikeSecretValue("$ACME_API_KEY")).toBe(false);
     expect(looksLikeSecretValue("https://example.com")).toBe(false);
-    expect(
-      looksLikeSecretValue(
-        "/opt/demo/bin/mcp-server",
-      ),
-    ).toBe(false);
+    expect(looksLikeSecretValue("/opt/demo/bin/mcp-server")).toBe(false);
     expect(looksLikeSecretValue("sk-fake0000000000000000000000")).toBe(true);
     expect(
       looksLikeSecretValue("00000000-0000-4000-8000-000000000000"),
@@ -61,7 +57,9 @@ describe("secrets", () => {
 
   test("catalog scrub aggregates hits", () => {
     const { servers, hits } = scrubMcpCatalog({
-      a: { env: { SERVICE_API_KEY: "0123456789abcdef0123456789abcdef.fake" } },
+      a: {
+        env: { SERVICE_API_KEY: "0123456789abcdef0123456789abcdef.fake" },
+      },
       b: { url: "http://127.0.0.1:3845/mcp" },
     });
     expect(servers.a?.env?.SERVICE_API_KEY).toBe("$SERVICE_API_KEY");

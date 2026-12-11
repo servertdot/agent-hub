@@ -121,7 +121,7 @@ export type KindSectionHits = {
  * Skills & MCP also get `[●][○]` bulk controls after the label.
  */
 export function kindSectionHits(
-  counts: Record<ResourceKind, number> & { harness: number },
+  counts: Partial<Record<ResourceKind, number>> & { harness: number },
   offsetCol = 0,
 ): KindSectionHits {
   let col = offsetCol;
@@ -132,7 +132,7 @@ export function kindSectionHits(
 
   for (const [index, tab] of MAIN_TABS.entries()) {
     const count =
-      tab === "harness" ? counts.harness : counts[tab];
+      tab === "harness" ? counts.harness : (counts[tab] ?? 0);
     const label = mainTabChrome(tab, index, count);
     tabs.push({ tab, startCol: col, endCol: col + label.length });
     col += label.length;

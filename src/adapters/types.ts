@@ -1,4 +1,4 @@
-import type { HarnessId, McpRef, OpResult, SkillRef } from "../types.ts";
+import type { HarnessId, McpRef, McpServer, OpResult, SkillRef } from "../types.ts";
 
 export interface HarnessAdapter {
   readonly id: HarnessId;
@@ -10,6 +10,8 @@ export interface HarnessAdapter {
     name: string,
     enabled: boolean,
     dryRun: boolean,
+    sourcePath?: string,
+    vacated?: boolean,
   ): Promise<OpResult>;
-  setMcp(name: string, enabled: boolean, dryRun: boolean): Promise<OpResult>;
+  setMcp(name: string, enabled: boolean, dryRun: boolean, catalogEntry?: McpServer): Promise<OpResult>;
 }

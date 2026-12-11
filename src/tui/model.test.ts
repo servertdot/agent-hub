@@ -40,6 +40,23 @@ function base(over: Partial<ViewState> = {}): ViewState {
 }
 
 describe("tui model", () => {
+  test("plugin skills inherit staged plugin state and remain read-only", () => {
+    const inherited: MatrixRow = { kind: "skill", name: "tdd", plugin: "demo@market", flags: { claude: true } };
+    const plugin: MatrixRow = { kind: "plugin", name: "demo@market", flags: { claude: true } };
+    const profile: Profile = { name: "empty", skills: {}, mcp: {} };
+    let s = base({ rows: [row, inherited, plugin], profile });
+    expect(effectiveFlag(inherited, "claude", s.staged, profile)).toBe(false);
+    expect(toggleCell(s, inherited, "claude")).toBe(s);
+    s = setKindFlags(s, "skill", true, ["claude"]);
+    expect(s.staged.has(cellKey("skill", "tdd", "claude"))).toBe(true);
+    s = toggleCell(s, plugin, "claude");
+    expect(effectiveFlag(inherited, "claude", s.staged, profile)).toBe(true);
+    expect(effectiveFlag(inherited, "cursor", s.staged, profile)).toBeUndefined();
+    const built = buildFullProfile(s);
+    expect(Object.keys(built.skills)).toEqual(["tdd"]);
+    expect(built.plugins?.["demo@market"]?.claude).toBe(true);
+  });
+
   test("toggle stages then clears when back to live", () => {
     let s = base();
     s = toggleCell(s, row, "cursor");
@@ -60,6 +77,7 @@ describe("tui model", () => {
           codex: false,
           pi: false,
           omp: false,
+          antigravity: false,
         },
       },
       mcp: {},
@@ -85,6 +103,7 @@ describe("tui model", () => {
           codex: false,
           pi: false,
           omp: true,
+          antigravity: true,
         },
       },
       mcp: {},
@@ -98,6 +117,7 @@ describe("tui model", () => {
       codex: false,
       pi: false,
       omp: true,
+      antigravity: true,
     });
   });
 
@@ -125,6 +145,7 @@ describe("tui model", () => {
           codex: false,
           pi: false,
           omp: false,
+          antigravity: false,
         },
       },
       mcp: {},
@@ -140,6 +161,23 @@ describe("tui model", () => {
     expect(cycleProfileName(["a", "b", "c"], "c", 1)).toBe("a");
     expect(cycleProfileName(["a", "b", "c"], "missing", 0)).toBe("a");
     expect(cycleProfileName([], "x", 1)).toBeUndefined();
+  });
+
+  test("restores unsaved edits after visiting another or a new profile", () => {
+    const stable: Profile = { name: "stable", skills: {}, mcp: {} };
+    const lab: Profile = { ...stable, name: "lab" };
+    let state = base({ profile: stable, profileName: "stable" });
+    state = toggleCell(state, row, "cursor");
+    state = loadProfileIntoState(state, lab, [row]);
+    expect(state.staged.size).toBe(0);
+    state = toggleCell(state, row, "claude");
+    state = newProfileIntoState(state, "third");
+    state = loadProfileIntoState(state, stable, [row]);
+    expect(state.staged.get(cellKey("skill", "tdd", "cursor"))).toBe(false);
+    state = toggleCell(state, row, "cursor"); // cancel stable's draft
+    state = loadProfileIntoState(state, lab, [row]);
+    expect(state.staged.get(cellKey("skill", "tdd", "claude"))).toBe(true);
+    expect(loadProfileIntoState(state, stable, [row]).staged.size).toBe(0);
   });
 
   test("kind tab isolates skills from mcp", () => {
@@ -180,7 +218,8 @@ describe("tui model", () => {
 
   test("cycleMainTab", () => {
     expect(cycleMainTab("skill")).toBe("mcp");
-    expect(cycleMainTab("mcp")).toBe("harness");
+    expect(cycleMainTab("mcp")).toBe("plugin");
+    expect(cycleMainTab("plugin")).toBe("harness");
     expect(cycleMainTab("harness")).toBe("skill");
   });
 
@@ -196,6 +235,7 @@ describe("tui model", () => {
           codex: false,
           pi: false,
           omp: false,
+          antigravity: false,
         },
       },
       {
@@ -207,6 +247,7 @@ describe("tui model", () => {
           codex: false,
           pi: false,
           omp: false,
+          antigravity: false,
         },
       },
     ];
@@ -244,6 +285,7 @@ describe("tui model", () => {
         codex: false,
         pi: false,
         omp: false,
+        antigravity: false,
       }),
     };
     const blocked = toggleHarness(s, "cursor");

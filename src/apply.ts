@@ -1,15 +1,20 @@
-import { adapters, enabledAdapters } from "./adapters/index.ts";
-import { loadConfig, loadProfile, setActiveProfile } from "./config.ts";
+import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { harnessSkillDir, hubWorkspaceSkillsDir } from "./paths.ts";
+import { resolveMcpCatalogForProfile } from "./profile-mcp.ts";
+import { applyClaudePlugins } from "./claude-plugins.ts";
+import { enabledAdapters } from "./adapters/index.ts";
+import { loadConfig, setActiveProfile } from "./config.ts";
 import { syncSharedToActiveProfile } from "./sync-shared.ts";
 import {
-  HARNESSES,
   type HarnessId,
+  type HarnessFlags,
   type OpResult,
   type Profile,
 } from "./types.ts";
 import {
   formatWorkspaceOps,
-  migrateSkillsToLibrary,
+  resolveSkillSource,
   syncWorkspace,
   workspaceOpsAsResults,
 } from "./workspace.ts";
@@ -19,134 +24,109 @@ export type ApplyOptions = {
   dryRun?: boolean;
   /** Limit to one harness. */
   harness?: HarnessId;
+  /** The TUI may preview unsaved hub-wide harness settings. */
+  harnesses?: HarnessFlags;
   /** Skip library migrate / shared park (tests). */
   skipWorkspacePrep?: boolean;
 };
 
-/** Skills/MCP that should be live on each harness after apply. */
-function desiredEnabled(
-  profile: Profile,
-  kind: "skills" | "mcp",
-): Map<HarnessId, Set<string>> {
-  const out = new Map<HarnessId, Set<string>>();
-  for (const id of HARNESSES) out.set(id, new Set());
-  const bucket = kind === "skills" ? profile.skills : profile.mcp;
-  for (const [name, flags] of Object.entries(bucket)) {
-    for (const id of HARNESSES) {
-      if (flags[id] === true) out.get(id)!.add(name);
-    }
-  }
-  return out;
-}
-
-async function projectProfile(
-  profile: Profile,
-  ads: ReturnType<typeof enabledAdapters>,
-  dryRun: boolean,
-): Promise<OpResult[]> {
-  const results: OpResult[] = [];
-
-  for (const [name, flags] of Object.entries(profile.skills)) {
-    for (const id of HARNESSES) {
-      if (flags[id] === undefined) continue;
-      const ad = adapters[id];
-      if (!ads.includes(ad)) continue;
-      results.push(await ad.setSkill(name, flags[id]!, dryRun));
-    }
-  }
-
-  for (const [name, flags] of Object.entries(profile.mcp)) {
-    for (const id of HARNESSES) {
-      if (flags[id] === undefined) continue;
-      const ad = adapters[id];
-      if (!ads.includes(ad)) continue;
-      results.push(await ad.setMcp(name, flags[id]!, dryRun));
-    }
-  }
-
-  return results;
-}
-
-/**
- * Remove harness projections that are not enabled in the profile.
- * Empty profile → clear all hub-managed skill links (and disable extra MCP).
- */
-async function pruneHarnessExtras(
-  profile: Profile,
-  ads: ReturnType<typeof enabledAdapters>,
-  dryRun: boolean,
-): Promise<OpResult[]> {
-  const results: OpResult[] = [];
-  const wantSkills = desiredEnabled(profile, "skills");
-  const wantMcp = desiredEnabled(profile, "mcp");
-
-  for (const ad of ads) {
-    const liveSkills = await ad.listSkills();
-    for (const s of liveSkills) {
-      if (wantSkills.get(ad.id)?.has(s.name)) continue;
-      results.push(await ad.setSkill(s.name, false, dryRun));
-    }
-
-    const liveMcp = await ad.listMcp();
-    for (const m of liveMcp) {
-      if (!m.enabled) continue;
-      if (wantMcp.get(ad.id)?.has(m.name)) continue;
-      results.push(await ad.setMcp(m.name, false, dryRun));
-    }
-  }
-
-  return results;
-}
-
 export async function applyProfile(opts: ApplyOptions): Promise<OpResult[]> {
   const { profile, dryRun = false, harness, skipWorkspacePrep = false } = opts;
   const cfg = await loadConfig();
-  let ads = enabledAdapters(cfg.harnesses);
-  if (harness) ads = ads.filter((a) => a.id === harness);
-
+  const harnesses = opts.harnesses ?? cfg.harnesses;
+  const ads = enabledAdapters(harnesses).filter(
+    (ad) => !harness || ad.id === harness,
+  );
   const results: OpResult[] = [];
-
-  // Active early so shared sync + skill sources target this profile.
-  if (!dryRun) await setActiveProfile(profile.name);
-
-  let effective = profile;
+  const effective: Profile = { ...profile, skills: { ...profile.skills } };
+  const incoming = new Set<string>();
+  const vacated = new Set<string>();
+  const conflicts = new Set<string>();
+  const catalog = await resolveMcpCatalogForProfile(profile.name);
+  // Workspace preparation can turn a live harness link into a dangling link.
+  // Its removal belongs in both the preview and the real run.
+  const live = await Promise.all(
+    ads.map(async (ad) => ({
+      ad,
+      skills: await ad.listSkills(),
+      mcp: await ad.listMcp(),
+    })),
+  );
 
   if (!skipWorkspacePrep) {
-    // ~/.agents + harness skill dirs (real installs) → active profile workspace
-    const synced = await syncSharedToActiveProfile({
+    const sync = await syncSharedToActiveProfile({
       dryRun,
       profileName: profile.name,
     });
-    results.push(...workspaceOpsAsResults(synced.ops));
-    for (const c of synced.conflicts) {
-      results.push({
-        harness: "pi",
-        kind: "skill",
-        name: c.name,
-        action: "enable",
-        status: "skipped",
-        detail: `external sync conflict — ${c.detail}`,
-      });
+    results.push(...workspaceOpsAsResults(sync.ops));
+    for (const name of sync.added) {
+      incoming.add(name);
+      effective.skills[name] ??= harnesses;
     }
-
-    // Legacy leftover absorb disabled — sync owns agents + harness real dirs.
-    const migrated = await migrateSkillsToLibrary({
-      dryRun,
-      skipShared: true,
-      skipHarness: true,
-    });
-    results.push(...workspaceOpsAsResults(migrated));
-
-    if (!dryRun && synced.added.length) {
-      effective = await loadProfile(profile.name);
+    for (const path of sync.vacated) vacated.add(path);
+    for (const conflict of sync.conflicts) {
+      for (const path of conflict.paths) conflicts.add(path);
     }
-    const wsOps = await syncWorkspace(effective, dryRun);
-    results.push(...workspaceOpsAsResults(wsOps));
+    const ops = await syncWorkspace(effective, dryRun, incoming);
+    results.push(...workspaceOpsAsResults(ops));
   }
 
-  results.push(...(await projectProfile(effective, ads, dryRun)));
-  results.push(...(await pruneHarnessExtras(effective, ads, dryRun)));
+  // Resolve desired sources from the requested workspace in both preview and apply.
+  // Library entries enabled by syncWorkspace will be reachable through that workspace.
+  const sources = new Map<string, string>();
+  for (const [name, flags] of Object.entries(effective.skills)) {
+    if (!ads.some((ad) => flags[ad.id])) continue;
+    const source = await resolveSkillSource(name, profile.name);
+    const workspace = join(hubWorkspaceSkillsDir(profile.name), name);
+    if (
+      incoming.has(name) ||
+      (dryRun && !skipWorkspacePrep && source && !existsSync(workspace))
+    ) {
+      sources.set(name, workspace);
+    } else if (source) sources.set(name, source);
+  }
 
+  for (const { ad, skills: liveSkills, mcp: liveMcp } of live) {
+    const skills = new Map<string, boolean>();
+    const mcp = new Map<string, boolean>();
+    // Start with live extras to prune, then overlay the profile's explicit flags.
+    for (const ref of liveSkills) {
+      if (!vacated.has(ref.path)) skills.set(ref.name, false);
+    }
+    for (const ref of liveMcp) {
+      if (ref.enabled) mcp.set(ref.name, false);
+    }
+    for (const [name, flags] of Object.entries(effective.skills)) {
+      if (flags[ad.id] !== undefined) skills.set(name, flags[ad.id]!);
+    }
+    for (const [name, flags] of Object.entries(profile.mcp)) {
+      if (flags[ad.id] !== undefined) mcp.set(name, flags[ad.id]!);
+    }
+    for (const [name, enabled] of skills) {
+      const dest = join(harnessSkillDir(ad.id), name);
+      if (conflicts.has(dest)) continue;
+      results.push(
+        await ad.setSkill(
+          name,
+          enabled,
+          dryRun,
+          sources.get(name),
+          vacated.has(dest),
+        ),
+      );
+    }
+    for (const [name, enabled] of mcp) {
+      const entry = catalog.mcpServers[name];
+      const definition = entry?.preserveHarnessSettings ? undefined : entry;
+      results.push(await ad.setMcp(name, enabled, dryRun, definition));
+    }
+    if (ad.id === "claude")
+      results.push(
+        ...(await applyClaudePlugins(profile.plugins ?? {}, dryRun)),
+      );
+  }
+
+  if (!dryRun) await setActiveProfile(profile.name);
   return results;
 }
 

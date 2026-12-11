@@ -1,25 +1,46 @@
 {
-  "name": "agent-hub",
+  "name": "ahub-cli",
   "version": "0.1.0",
-  "description": "CLI + TUI to manage skills and MCP servers across Cursor, Claude Code, Codex, pi, and OMP from one place.",
+  "description": "CLI + TUI to manage skills and MCP servers across Cursor, Claude Code, Codex, pi, OMP, and Antigravity from one place.",
   "type": "module",
   "bin": {
-    "agent-hub": "./bin/agent-hub",
-    "ahub": "./bin/agent-hub"
+    "agent-hub": "./dist/cli.js",
+    "ahub": "./dist/cli.js"
   },
+  "files": [
+    "dist",
+    "profiles",
+    "skills"
+  ],
   "scripts": {
     "dev": "bun run src/cli.ts",
-    "build": "bun build src/cli.ts --outdir dist --target node --format esm",
-    "start": "bun run dist/cli.js",
+    "build": "bun build src/cli.ts --outdir dist --target node --format esm --packages external --production && chmod +x dist/cli.js",
+    "start": "node dist/cli.js",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "prepublishOnly": "bun run lint && bun test && bun run build"
   },
   "engines": {
     "node": ">=22"
   },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "author": "Andrey Astafev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/servertdot/agent-hub.git"
+  },
+  "homepage": "https://github.com/servertdot/agent-hub#readme",
+  "bugs": {
+    "url": "https://github.com/servertdot/agent-hub/issues"
+  },
   "keywords": [
     "ai-agents",
+    "agent-hub",
+    "ahub",
     "skills",
     "mcp",
     "cli",
@@ -28,13 +49,15 @@
     "claude-code",
     "codex",
     "pi",
-    "omp"
+    "omp",
+    "antigravity"
   ],
   "license": "MIT",
   "dependencies": {
     "citty": "^0.1.6",
     "ink": "^6.3.0",
     "react": "^19.1.0",
+    "toml-eslint-parser": "^0.10.0",
     "yaml": "^2.8.0",
     "zod": "^4.1.5"
   },

@@ -1,5 +1,9 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { parseTOML, getStaticTOMLValue, type AST } from "toml-eslint-parser";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { isSameNameEnvRef } from "../secrets.ts";
 import type { HarnessId, McpRef, McpServer, OpResult } from "../types.ts";
 
 /** Line range [start, end) of mcp_servers.<name> plus dotted subtables. */
@@ -45,84 +49,227 @@ export function findMcpBlock(
   };
 }
 
-export function isMcpEnabledInBlock(body: string): boolean {
-  for (const line of body.split("\n")) {
-    const m = line.match(/^\s*enabled\s*=\s*(true|false)\s*$/i);
-    if (m) return m[1]!.toLowerCase() === "true";
-  }
-  return true;
+type FieldValue = string | boolean | string[] | Record<string, string>;
+type Changes = Map<string, FieldValue | undefined>;
+
+function tomlKey(s: string): string {
+  return /^[\w-]+$/.test(s) ? s : JSON.stringify(s);
 }
 
-export function setEnabledInBlock(body: string, enabled: boolean): string {
-  const lines = body.split("\n");
-  let found = false;
-  const next = lines.map((line) => {
-    if (/^\s*enabled\s*=/.test(line)) {
-      found = true;
-      const indent = line.match(/^\s*/)?.[0] ?? "";
-      return `${indent}enabled = ${enabled}`;
-    }
-    return line;
-  });
-  if (!found) {
-    if (next.length === 0) return `enabled = ${enabled}`;
-    next.splice(1, 0, `enabled = ${enabled}`);
+function tomlValue(value: FieldValue): string {
+  if (Array.isArray(value))
+    return `[${value.map((v) => JSON.stringify(v)).join(", ")}]`;
+  if (typeof value === "object") {
+    const entries = Object.entries(value).map(
+      ([k, v]) => `${tomlKey(k)} = ${JSON.stringify(v)}`,
+    );
+    return `{ ${entries.join(", ")} }`;
   }
-  return next.join("\n");
+  return JSON.stringify(value);
+}
+
+function assignments(path: string[], fields: Changes): string[] {
+  const lines: string[] = [];
+  for (const [key, value] of fields) {
+    if (value !== undefined)
+      lines.push(
+        `${[...path, key].map(tomlKey).join(".")} = ${tomlValue(value)}`,
+      );
+  }
+  return lines;
+}
+
+function startsWithPath(
+  path: readonly (number | string)[],
+  prefix: readonly string[],
+): boolean {
+  return prefix.every((key, i) => path[i] === key);
+}
+
+// An inline table is self-contained in TOML. Keep the original spelling and
+// values of its other entries when the managed server is nested inside one.
+function patchInline(
+  text: string,
+  table: AST.TOMLInlineTable,
+  path: string[],
+  fields: Changes,
+): string {
+  const entries: string[] = [];
+  let nested = false;
+  for (const entry of table.body) {
+    const key = getStaticTOMLValue(entry.key);
+    if (startsWithPath(path, key) && entry.value.type === "TOMLInlineTable") {
+      entries.push(
+        text.slice(entry.range[0], entry.value.range[0]) +
+          patchInline(text, entry.value, path.slice(key.length), fields),
+      );
+      nested = true;
+    } else if (!startsWithPath(key, path) || !fields.has(key[path.length]!)) {
+      entries.push(text.slice(...entry.range));
+    }
+  }
+  if (!nested) entries.push(...assignments(path, fields));
+  return `{ ${entries.join(", ")} }`;
+}
+
+/** Edit only the AST ranges owned by changed fields. Unknown settings, other
+ * tables, and comments outside those ranges stay byte-for-byte intact. */
+function patchServer(
+  text: string,
+  ast: AST.TOMLProgram,
+  name: string,
+  fields: Changes,
+): string {
+  const prefix = ["mcp_servers", name];
+  const edits: Array<{ start: number; end: number; value: string }> = [];
+  const missing = new Map(fields);
+  const removeLines = (range: [number, number]) => {
+    const newline = text.indexOf("\n", range[1]);
+    edits.push({
+      start: text.lastIndexOf("\n", range[0] - 1) + 1,
+      end: newline < 0 ? text.length : newline + 1,
+      value: "",
+    });
+  };
+  const top = ast.body[0];
+  let parent: AST.TOMLTable | AST.TOMLTopLevelTable | undefined;
+  let insideInline = false;
+  const tables = top.body.filter(
+    (n): n is AST.TOMLTable => n.type === "TOMLTable",
+  );
+  for (const table of [top, ...tables]) {
+    const base = table.type === "TOMLTable" ? table.resolvedKey : [];
+    if (startsWithPath(base, prefix) && base.length === 2) parent = table;
+    if (startsWithPath(base, prefix) && fields.has(String(base[2]))) {
+      removeLines(table.range);
+      continue;
+    }
+    for (const item of table.body) {
+      if (item.type !== "TOMLKeyValue") continue;
+      const key = [...base, ...getStaticTOMLValue(item.key)].map(String);
+      if (
+        startsWithPath(prefix, key) &&
+        item.value.type === "TOMLInlineTable"
+      ) {
+        const value = patchInline(
+          text,
+          item.value,
+          prefix.slice(key.length),
+          fields,
+        );
+        edits.push({
+          start: item.value.range[0],
+          end: item.value.range[1],
+          value,
+        });
+        insideInline = true;
+      }
+      if (!startsWithPath(key, prefix) || key.length <= prefix.length) continue;
+      // Dotted assignments can declare the server without an explicit table.
+      if (base.length < prefix.length) parent = table;
+      const field = key[2]!;
+      if (!fields.has(field)) continue;
+      const value = fields.get(field);
+      if (key.length === 3 && value !== undefined) {
+        edits.push({
+          start: item.value.range[0],
+          end: item.value.range[1],
+          value: tomlValue(value),
+        });
+        missing.delete(field);
+      } else {
+        removeLines(item.range);
+      }
+    }
+  }
+
+  if (!insideInline) {
+    const remaining =
+      parent?.type === "TOMLTable"
+        ? prefix.slice(parent.resolvedKey.length)
+        : parent
+          ? prefix
+          : [];
+    const lines = assignments(remaining, missing);
+    if (lines.length) {
+      const nl = text.includes("\r\n") ? "\r\n" : "\n";
+      let pos = text.length;
+      if (!parent) lines.unshift(`[mcp_servers.${tomlKey(name)}]`);
+      else if (parent.type === "TOMLTopLevelTable") pos = 0;
+      else {
+        const eol = text.indexOf("\n", parent.key.range[1]);
+        if (eol >= 0) pos = eol + 1;
+      }
+      const sep = pos && text[pos - 1] !== "\n" ? nl : "";
+      edits.push({ start: pos, end: pos, value: sep + lines.join(nl) + nl });
+    }
+  }
+
+  for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end)) {
+    text = text.slice(0, edit.start) + edit.value + text.slice(edit.end);
+  }
+  return text;
+}
+
+function serverEntries(ast: AST.TOMLProgram) {
+  return (getStaticTOMLValue(ast).mcp_servers ?? {}) as Record<
+    string,
+    Record<string, unknown>
+  >;
+}
+
+export function readTomlMcpServers(text: string) {
+  return serverEntries(parseTOML(text));
 }
 
 export function listTomlMcp(text: string, source: string): McpRef[] {
-  const names = new Set<string>();
-  for (const line of text.split("\n")) {
-    const m = line.match(/^\[mcp_servers\.([^.\]\s]+)\]/);
-    if (m) names.add(m[1]!);
-  }
-  return [...names]
+  const servers = readTomlMcpServers(text);
+  return Object.keys(servers)
     .sort()
-    .map((name) => {
-      const block = findMcpBlock(text, name);
-      return {
-        name,
-        enabled: block ? isMcpEnabledInBlock(block.body) : true,
-        source,
-      };
-    });
+    .map((name) => ({
+      name,
+      source,
+      enabled: servers[name]!.enabled !== false,
+    }));
+}
+
+export function isMcpEnabledInBlock(body: string): boolean {
+  return listTomlMcp(body, "codex")[0]?.enabled ?? true;
+}
+
+export function setEnabledInBlock(body: string, enabled: boolean): string {
+  const ast = parseTOML(body);
+  const name = Object.keys(serverEntries(ast))[0];
+  return name
+    ? patchServer(body, ast, name, new Map([["enabled", enabled]]))
+    : body;
+}
+
+function tomlConnectionFields(entry: McpServer) {
+  const env: Record<string, string> = {};
+  const inherited: string[] = [];
+  for (const [name, value] of Object.entries(entry.env ?? {})) {
+    if (isSameNameEnvRef(name, value)) {
+      inherited.push(name);
+    } else {
+      env[name] = value;
+    }
+  }
+  return {
+    command: entry.command,
+    args: entry.args,
+    url: entry.url,
+    cwd: entry.cwd,
+    env: Object.keys(env).length ? env : undefined,
+    env_vars: inherited.length ? inherited : undefined,
+    http_headers: entry.headers,
+  };
 }
 
 export function renderTomlMcpBlock(name: string, entry: McpServer): string {
-  const lines = [`[mcp_servers.${name}]`, "enabled = true"];
-  if (entry.command) lines.push(`command = ${tomlString(entry.command)}`);
-  if (entry.args?.length) {
-    lines.push(`args = [${entry.args.map(tomlString).join(", ")}]`);
-  }
-  if (entry.url) lines.push(`url = ${tomlString(entry.url)}`);
-  if (entry.cwd) lines.push(`cwd = ${tomlString(entry.cwd)}`);
-  if (entry.env && Object.keys(entry.env).length) {
-    lines.push("");
-    lines.push(`[mcp_servers.${name}.env]`);
-    for (const [k, v] of Object.entries(entry.env)) {
-      lines.push(`${k} = ${tomlString(v)}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-function tomlString(s: string): string {
-  return JSON.stringify(s);
-}
-
-function spliceBlock(
-  text: string,
-  startLine: number,
-  endLine: number,
-  newBody: string,
-): string {
-  const lines = text.split("\n");
-  return [
-    ...lines.slice(0, startLine),
-    ...newBody.split("\n"),
-    ...lines.slice(endLine),
-  ].join("\n");
+  const fields: Changes = new Map(Object.entries(tomlConnectionFields(entry)));
+  fields.set("enabled", true);
+  return patchServer("", parseTOML(""), name, fields).trimEnd();
 }
 
 export async function setTomlMcp(opts: {
@@ -134,120 +281,46 @@ export async function setTomlMcp(opts: {
   catalogEntry?: McpServer;
 }): Promise<OpResult> {
   const { harness, path, name, enabled, dryRun, catalogEntry } = opts;
+  const base = { harness, kind: "mcp" as const, name };
   const action = enabled ? "enable" : "disable";
+  const text = existsSync(path) ? await readFile(path, "utf8") : "";
+  const ast = parseTOML(text);
+  const current = serverEntries(ast)[name];
 
-  if (!existsSync(path) && !(enabled && catalogEntry)) {
+  if (enabled && !current && !catalogEntry) {
     return {
-      harness,
-      kind: "mcp",
-      name,
+      ...base,
       action,
       status: "skipped",
-      detail: `missing ${path}`,
+      detail: "not in config.toml and no catalog entry",
     };
   }
-
-  const text = existsSync(path) ? await readFile(path, "utf8") : "";
-  const block = findMcpBlock(text, name);
-
-  if (enabled) {
-    if (block) {
-      if (isMcpEnabledInBlock(block.body)) {
-        return {
-          harness,
-          kind: "mcp",
-          name,
-          action: "noop",
-          status: "ok",
-          detail: "already enabled",
-        };
-      }
-      if (dryRun) {
-        return {
-          harness,
-          kind: "mcp",
-          name,
-          action: "would-enable",
-          status: "planned",
-          detail: path,
-        };
-      }
-      const newBody = setEnabledInBlock(block.body, true);
-      await writeFile(
-        path,
-        spliceBlock(text, block.start, block.end, newBody),
-        "utf8",
-      );
-      return { harness, kind: "mcp", name, action, status: "ok", detail: path };
+  const fields: Changes = new Map();
+  if (current ? (current.enabled !== false) !== enabled : enabled)
+    fields.set("enabled", enabled);
+  if (enabled && catalogEntry) {
+    const desired = tomlConnectionFields(catalogEntry);
+    for (const [key, value] of Object.entries(desired)) {
+      if (!isDeepStrictEqual(current?.[key], value)) fields.set(key, value);
     }
-    if (!catalogEntry) {
-      return {
-        harness,
-        kind: "mcp",
-        name,
-        action,
-        status: "skipped",
-        detail: "not in config.toml and no catalog entry",
-      };
-    }
-    if (dryRun) {
-      return {
-        harness,
-        kind: "mcp",
-        name,
-        action: "would-enable",
-        status: "planned",
-        detail: `append to ${path}`,
-      };
-    }
-    const addition = renderTomlMcpBlock(name, catalogEntry);
-    const sep = text === "" || text.endsWith("\n") ? "" : "\n";
-    await writeFile(path, `${text}${sep}\n${addition}\n`, "utf8");
-    return {
-      harness,
-      kind: "mcp",
-      name,
-      action,
-      status: "ok",
-      detail: `appended ${path}`,
-    };
   }
-
-  if (!block) {
+  if (!fields.size)
+    return { ...base, action: "noop", status: "ok", detail: "already matches" };
+  const next = !text && enabled && catalogEntry
+    ? renderTomlMcpBlock(name, catalogEntry) + "\n"
+    : patchServer(text, ast, name, fields);
+  const changed = [...fields.keys()].filter((key) => key !== "enabled");
+  const detail = current && changed.length ? `${path} (update ${changed.join(", ")})` : path;
+  // Verify the generated document before reporting a plan or writing live settings.
+  parseTOML(next);
+  if (dryRun)
     return {
-      harness,
-      kind: "mcp",
-      name,
-      action: "noop",
-      status: "ok",
-      detail: "already absent",
-    };
-  }
-  if (!isMcpEnabledInBlock(block.body)) {
-    return {
-      harness,
-      kind: "mcp",
-      name,
-      action: "noop",
-      status: "ok",
-      detail: "already disabled",
-    };
-  }
-  if (dryRun) {
-    return {
-      harness,
-      kind: "mcp",
-      name,
-      action: "would-disable",
+      ...base,
+      action: enabled ? "would-enable" : "would-disable",
       status: "planned",
-      detail: path,
+      detail,
     };
-  }
-  const newBody = setEnabledInBlock(block.body, false);
-  await writeFile(
-    path,
-    spliceBlock(text, block.start, block.end, newBody),
-    "utf8",
-  );
-  return { harness, kind: "mcp", name, action, status: "ok", detail: path };
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, next, "utf8");
+  return { ...base, action, status: "ok", detail };
 }
