@@ -21,6 +21,7 @@ export const ProfileSchema = z.strictObject({
 export type Profile = z.infer<typeof ProfileSchema>;
 
 export const HubConfigSchema = z.looseObject({
+  groups: z.record(Name, z.array(z.enum(HARNESSES)).min(1)).optional(),
   harnesses: z
     .looseObject({
       cursor: z.boolean().default(true),

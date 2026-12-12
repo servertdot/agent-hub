@@ -19,13 +19,14 @@ A profile describes which skills, MCP servers and user plugins should be enabled
 
 ```text
 ~/.agent-hub/
-  config.yaml                  # managed clients and extra skill roots
+  config.yaml                  # managed clients, groups and extra skill roots
+  inbox.json                   # local, deferred and ignored installations
   profiles/<profile>.yaml      # desired flags
   workspaces/<profile>/skills/ # private packages and links
   workspaces/<profile>/mcp.yaml
   library/skills/              # migrated and unclaimed packages
   catalog/mcp.yaml             # global fallback
-  state.json                   # active profile
+  state.json                   # active and previous profiles
   history/                     # operation metadata
   backups/operations/          # protected restore data
 ```
@@ -64,7 +65,7 @@ bun link          # puts `agent-hub` / `ahub` on PATH
 # or: bun run dev -- status
 ```
 
-## First run and upgrade from 0.1
+## First run and upgrade from 0.1 or 0.2
 
 Existing profiles, workspaces and library packages stay in place. Reading them does not migrate them. Check the enabled clients in **Harnesses** before importing anything. The default manages Cursor, Claude Code, Codex, pi and OMP. Antigravity is opt-in. Management, a detected executable and an existing configuration are three separate indicators in `status`.
 
@@ -82,7 +83,9 @@ Choose a fresh snapshot name to keep an earlier snapshot intact. A snapshot reco
 
 `migrate` is optional. Before the first activation it moves skills into the library and records their original membership for `profile save`. Preview it with `migrate --dry-run` before moving anything.
 
-In 0.2 the first **Enter** opens **Changes**. The second confirms the displayed plan. **Esc** cancels the review. A CLI `apply` remains a write command. Run `diff` with the same options to preview it. Use **History** or `rollback` to restore a previous configuration.
+The first **Enter** opens **Changes**. The second confirms the displayed plan. **Esc** cancels the review. A CLI `apply` remains a write command. Run `diff` with the same options to preview it. Use **History** or `rollback` to restore a previous configuration.
+
+In 0.3 use **I** to review incoming resources before a profile switch. **a** opens Actions in Ink. In the numbered menu use `actions` and keep using `a` for Changes. Older releases ignore Inbox exceptions. Before downgrading, stop any watcher and use 0.3 History to review and undo unwanted operations. Keep a private backup of the Hub and client configurations. Check the old release's `diff` before applying or restarting automatic imports.
 
 ## Applying a profile
 
@@ -118,7 +121,11 @@ agent-hub cost
 
 Install, adopt and remove default to the active profile. Use `copy` to reuse a name owned by another workspace. Add `--apply` to prepare the profile change and client writes in one operation. If two packages differ, compare the reported paths before retrying. Comparisons include nested files, permissions and symlinks. Extra source directories in `config.yaml` under `catalog.skillRoots` are read-only. Enabling a skill from a unique extra source copies it into the workspace.
 
-`sync` explicitly imports real packages from managed client directories and shared skills. Use `--shared keep` to skip the latter. `sync --apply` also projects the profile, including cleanup. `watch --apply` watches those roots and applies after incoming packages are detected. It reports conflicts and waits for another change. `watch --dry-run` previews one scan and exits.
+`sync` explicitly imports real packages from managed client directories and shared skills. Use `--shared keep` to skip the latter. `sync --apply` also projects the profile, including cleanup. Both honor Inbox exceptions.
+
+`watch` imports new skill packages into the active profile. `watch --apply` additionally projects just those skills. Both modes announce incoming MCP settings for review in Inbox and leave client connections alone. Use `watch --sources codex,pi --apply` to limit approved incoming roots. The default covers enabled clients and the shared root (`agents`). `--harness` limits both discovery and projection to one client.
+
+If `--profile` differs from the active profile, the watcher reports both names and leaves incoming skills in place. A profile switch during import also sends ambiguous packages to Inbox. Conflicting copies stay in place while unrelated new skills import together. Removing a competing copy triggers another check. `watch --dry-run` previews one scan and exits with code 2 for unresolved conflicts or blockers. Use `r` in a running editor to refresh while retaining drafts.
 
 If two clients share a `skills` directory, even adding a new name can affect both. For example, when `~/.pi/agent/skills` points to `~/.codex/skills`, a Codex-only plan that adds, redirects or removes a skill reports both paths and stops before writing. This also protects clients whose management is off. On a case-insensitive volume, `Skills` and `skills` can refer to the same directory. The check also covers links to individual skills and paths the plan would create.
 
@@ -175,6 +182,10 @@ For Claude Code and Cursor, disabling an existing server requires a project. A g
 
 | Keys | Action |
 |---|---|
+| `a`, `I`, `+` | Open Actions, Inbox or the install wizard. |
+| `v` / `V`, `f`, `S` | Mark a row or clear marks, filter differences, align marked or filtered rows. |
+| `b` | Create, edit or remove a named group of clients. |
+| `N`, `P`, `B` | Duplicate the open profile, compare and transfer selected differences, return to the previous saved profile through Changes. |
 | `p` / `n` | Open profiles or create an empty one. Switching profiles keeps other drafts. |
 | `1`–`4`, arrows, Tab / Space | Select Skills, MCP, Plugins or Harnesses, navigate and toggle a cell. |
 | `/`, `h`, `g` / `G`, `i` | Search, select clients for editing, jump to first/last or inspect sources and token estimates. |
@@ -186,6 +197,27 @@ For Claude Code and Cursor, disabling an existing server requires a project. A g
 | `?`, `q` | Help or exit. Save the current draft, save all, discard or return when prompted. |
 
 In the menu use `n 3` to toggle row 3, `col` for the next client, `/doc` to search, `p work` to switch, `p new demo` to create, `c 3 lab` or `C lab` to copy, and `z 3` to exclude. Use `a` twice to review and confirm, `q` to cancel, and `H` followed by `show 1` or `u 1` for history and recovery.
+
+### Inbox and installation
+
+Open `I` to inspect the source, clients and proposed profile. Hub scans on startup and refresh without running servers. Hub links are skipped. Plugin and package skills carry a read-only owner label. Press Enter on an incoming resource to install it, `l` to keep it local, `d` to defer or `i` to ignore this version. These decisions protect the source from automatic cleanup and import across profiles. A changed ignored version resurfaces for review. Use `x` for Exceptions and `u` to undo a decision. Review and confirm changes with Enter.
+
+1. Press `+` and choose `s` for a folder containing `SKILL.md`, `l` for the library or `m` for an MCP file. Enter the path and, for a bare MCP definition, the server name. In a multi-server file use arrows and Space to mark entries.
+2. Use `p` to cycle destination profiles. Use `t` to clear or select all targets, the displayed numbers to toggle individual clients, or `g` to cycle saved groups. For Codex and pi only, clear the targets and choose `3` and `4`. Check missing variable names and unsupported transports.
+3. Resolve conflicts per entry. `r` chooses the incoming source, `c` projects the saved version, `k` keeps conflicting local installations, `n` saves a separate name and `d` defers the entry. Changing targets or profile clears version choices.
+4. Press `w` to preview saving to the profile or `a` to include projection to the selected targets. Enter confirms. Esc cancels without creating copies. Scoped installation and alignment leave the active profile unchanged and retain unrelated drafts.
+
+Saving with `w` always leaves a shared package available to other clients. To move it out of the shared directory, select `m` and preview with `a`. Retained sources appear in Exceptions. To move a copy you kept earlier, use `I` → `x` → `u`, confirm, and reopen Inbox. Hub lists unmanaged copies even when their contents match the profile.
+
+### Aligning clients and comparing profiles
+
+Use `b`, then `n`, enter a group name, toggle the displayed client numbers and press `w` to preview. Groups live in `config.yaml`, for example `groups: { main: [claude, pi] }`. Disabled clients are skipped. On Skills or MCP press `S`, cycle the source with `s` (saved profile or managed client), choose targets with `g` or numbers and press `f` to show differences and their reasons. Use `/` to narrow the list. Mark rows with `v` and reopen `S`. With no marks in the tab, all filtered rows participate. Hidden marks stay out. The default adds missing items. Independently opt into `r` replacement, `d` removal of extras or `x` releasing exceptions for affected targets. Press Enter for one combined plan and again to confirm. The source stays intact.
+
+Alignment skips unsupported transports for individual clients and lists the reason in Changes. For example, a group can receive an SSE server in Claude Code while Codex receives only the compatible servers.
+
+`N` copies the edited profile with its private packages and MCP settings. `P` compares it with another saved profile. Choose the destination, mark differences with Space and press Enter to review the transfer. With no marks, Enter previews just the focused difference. The plan can include removals. `B` loads the previous profile's current saved settings through Changes. For historical file versions use History instead.
+
+In the numbered menu use the same shortcuts, `v 3` to mark a matrix row, `row 3` to focus an action item, `space` to mark it, a blank line for Enter, and `esc` to cancel a text prompt.
 
 ## History and recovery
 
@@ -201,7 +233,7 @@ The executor locks competing writes, checks inputs against the preview, prepares
 
 Recovery checks completed steps and any interrupted rename. Unstarted destinations are left alone. A failed recovery lists the affected paths and remains available through `rollback --dry-run`. If an older rollback would delete the active profile or break an existing skill link, Hub lists the dependencies. Undo the later activation or move the dependent links first.
 
-When undoing a profile switch, Hub checks that the profile will exist and each restored skill link will lead to a readable `SKILL.md`. Files restored in the same operation count. If another operation removed a required profile or package, undo that removal first and preview the switch rollback again.
+When undoing a profile switch, Hub checks that the profile will exist and each restored skill link will lead to a readable `SKILL.md`. New 0.3 operations also check the original linked package digest, including nested files, permissions and link targets. Files restored in the same operation count. If another operation removed or changed a required package, undo that operation first and preview the switch rollback again.
 
 History lists paths, digests, changes and backup sizes. The copies in `backups/operations/ID` can contain credentials. Keep them private. Directories use mode 0700, journal files 0600. The default retention is 20 completed or recovered operations. Set `AGENT_HUB_HISTORY_LIMIT` to a positive integer to change it. Explicit cleanup removes older restore points permanently and preserves pending operations.
 

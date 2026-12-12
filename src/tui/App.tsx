@@ -4,7 +4,16 @@ import { HARNESSES, type HarnessId, type MatrixRow } from "../types.ts";
 import { hasConfiguration, clientFound } from "../adapters/index.ts";
 import { operationDetails, history, pending, type Operation } from "../history.ts";
 import { StalePlan } from "../changes.ts";
-import { Editor, MergeConflict, help, reviewRestore, type EditorOptions, type Review } from "./editor.ts";
+import { rowKey } from "../alignment.ts";
+import { Actions, shortcuts } from "./actions.ts";
+import {
+  Editor,
+  MergeConflict,
+  help,
+  reviewRestore,
+  type EditorOptions,
+  type Review,
+} from "./editor.ts";
 import {
   cellKey,
   countByKind,
@@ -47,6 +56,7 @@ type Mode =
   | "quit"
   | "conflict"
   | "help"
+  | "actions"
   | "error"
   | "resource";
 
@@ -58,6 +68,7 @@ export function App(options: EditorOptions) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [editor] = useState(() => new Editor(options));
+  const [actions] = useState(() => new Actions(editor));
   const [, refresh] = useReducer((n) => n + 1, 0);
   const [mode, setMode] = useState<Mode>("matrix");
   const [sidebar, setSidebar] = useState(false);
@@ -155,7 +166,7 @@ export function App(options: EditorOptions) {
     setScroll(0);
     setFlash("");
   }
-  function run(fn: () => Promise<void>, intent: "save" | "review" = "save") {
+  function run(fn: () => Promise<void>, intent: "save" | "review" | "action" = "save") {
     if (busy.current) return;
     busy.current = true;
     setFlash("");
@@ -163,6 +174,15 @@ export function App(options: EditorOptions) {
     void fn()
       .catch((err) => {
         setScroll(0);
+        if (intent === "action" && mode === "actions") {
+          actions.message = err instanceof Error ? err.message : "Action failed";
+          return;
+        }
+        if (intent === "action") {
+          setReport([err instanceof Error ? err.message : "Action failed"]);
+          setMode("error");
+          return;
+        }
         setConflict(intent);
         if (err instanceof MergeConflict) {
           setReport(err.conflicts);
@@ -181,6 +201,14 @@ export function App(options: EditorOptions) {
     setScroll(0);
     setReview(next);
     setMode("changes");
+  }
+  function action(key: string, text?: string) {
+    run(async () => {
+      const result = await (mode === "actions" ? actions.key(key, text) : actions.start(key));
+      if (result === "back") back();
+      else if (result) showReview(result);
+      else setMode("actions");
+    }, "action");
   }
   function prepare(resolution?: "draft" | "disk") {
     run(async () => {
@@ -211,17 +239,20 @@ export function App(options: EditorOptions) {
       );
       return;
     }
-    run(async () => {
-      try {
-        setReport(await editor.confirm(review));
-        setScroll(0);
-        setMode("report");
-      } catch (err) {
-        if (!(err instanceof StalePlan)) throw err;
-        showReview(review.restore ? reviewRestore(review.restore) : await editor.review());
-        setFlash("Files changed · review the new plan before confirming");
-      }
-    }, "review");
+    run(
+      async () => {
+        try {
+          setReport(await editor.confirm(review));
+          setScroll(0);
+          setMode("report");
+        } catch (err) {
+          if (!(err instanceof StalePlan)) throw err;
+          showReview(await editor.rebuild(review));
+          setFlash("Files changed · review the new plan before confirming");
+        }
+      },
+      review.refresh ? "action" : "review",
+    );
   }
   function openHistory() {
     run(async () => {
@@ -328,6 +359,21 @@ export function App(options: EditorOptions) {
       } else exit();
     };
     if (key.ctrl && input === "c") return quit();
+    if (mode === "actions") {
+      if (key.escape) return back();
+      if (key.return) return action("enter");
+      if (actions.page.submit) {
+        void actions.key(key.backspace || key.delete ? "backspace" : "text", key.ctrl ? "" : input);
+        refresh();
+        return;
+      }
+      if (key.pageDown || key.pageUp) {
+        actions.offset = Math.max(0, actions.offset + (key.pageDown ? 1 : -1));
+        refresh();
+        return;
+      }
+      return action(key.upArrow ? "up" : key.downArrow ? "down" : input);
+    }
     if (mode === "search" || mode === "new") {
       if (key.escape) return back();
       if (key.return) {
@@ -376,7 +422,8 @@ export function App(options: EditorOptions) {
         return conflict === "review" ? prepare(resolution) : save(resolution);
       }
       if (mode === "history") {
-        if (up || down) setOpIndex(Math.max(0, Math.min(operations.length - 1, opIndex + (up ? -1 : 1))));
+        if (up || down)
+          setOpIndex(Math.max(0, Math.min(operations.length - 1, opIndex + (up ? -1 : 1))));
         if (key.return && operation) setMode("details");
       }
       if (input === "u" && ["history", "details", "report"].includes(mode)) {
@@ -386,10 +433,15 @@ export function App(options: EditorOptions) {
       }
       if (mode === "changes") {
         if (key.return) return confirm();
-        if (!review?.restore && ["i", "k", "x", "s", "l"].includes(input)) {
+        if (
+          !review?.restore &&
+          (!review?.refresh || review.previous) &&
+          ["i", "k", "x", "s", "l"].includes(input)
+        ) {
           if (input === "s" || input === "l") editor.shared = input === "s" ? "import" : "keep";
           else editor.external = input === "i" ? "import" : input === "x" ? "strict" : "keep";
-          prepare();
+          if (review?.previous) run(async () => showReview(await editor.rebuild(review)), "action");
+          else prepare();
           return;
         }
       }
@@ -409,11 +461,18 @@ export function App(options: EditorOptions) {
       return;
     }
     if (input === "w" && mode !== "copy") return save();
+    if (mode !== "copy" && shortcuts.some((key) => key === input)) {
+      actions.message = "";
+      return action(input);
+    }
     if (sidebar) {
       if (key.escape || input === "]") return back();
       if (up || down)
         setSide(
-          Math.max(0, Math.min(editor.names.length - Number(mode === "copy"), sideCursor + (up ? -1 : 1))),
+          Math.max(
+            0,
+            Math.min(editor.names.length - Number(mode === "copy"), sideCursor + (up ? -1 : 1)),
+          ),
         );
       if (key.return || key.rightArrow) choose(sideCursor);
       return;
@@ -436,6 +495,13 @@ export function App(options: EditorOptions) {
     }
     if (input === "c" || input === "C") return beginCopy(input === "C");
     if (key.return) return prepare();
+    if (input === "v" || input === "V") {
+      if (input === "V") editor.marked.clear();
+      else editor.mark(selected);
+      refresh();
+      return;
+    }
+    if (input === "f" && !harnessTab) return run(() => editor.filterDifferences());
     if (input === "z" && selected && !selected.plugin) {
       const k = selected.kind + "/" + selected.name;
       if (!editor.excluded.delete(k)) editor.excluded.add(k);
@@ -446,6 +512,7 @@ export function App(options: EditorOptions) {
       setReport([
         selected.name,
         selected.metadataName ?? "",
+        ...(s.differences?.get(rowKey(selected)) ?? []),
         ...(selected.diagnostics ?? []),
         ...(selected.sources?.map((ref) => ref.source + " · " + ref.path) ?? [selected.basis ?? ""]),
         ...Object.entries(selected.clients ?? {}).map(([id, note]) => id + " · " + note),
@@ -498,13 +565,62 @@ export function App(options: EditorOptions) {
     refresh();
   });
 
+  if (mode === "actions") {
+    const { page, index } = actions;
+    const available = Math.max(1, height - 3 - page.hints.length);
+    const info = wrapLines(actions.info, width - 1);
+    const listHeight = Math.min(
+      page.items.length,
+      Math.max(1, available - Math.min(info.length + 1, Math.ceil(available / 2))),
+    );
+    const listStart = scrollToKeepCursor(index, 0, Math.max(1, listHeight), page.items.length);
+    const infoHeight = Math.max(1, available - listHeight - 1);
+    const pages = Math.max(1, Math.ceil(info.length / infoHeight));
+    const infoPage = Math.min(actions.offset, pages - 1);
+    return (
+      <Box flexDirection="column" width={width} height={height}>
+        <Text bold wrap="truncate-end">
+          {title}
+        </Text>
+        <Text color="cyan" bold wrap="truncate-end">
+          {page.title}
+          {page.items.length ? "   " + (index + 1) + "/" + page.items.length : ""}
+          {pages > 1 ? " · details " + (infoPage + 1) + "/" + pages : ""}
+        </Text>
+        <Box height={available} flexDirection="column">
+          {page.submit && <Text wrap="truncate-start">{"> " + actions.input + "█"}</Text>}
+          {page.items.slice(listStart, listStart + listHeight).map((label, i) => (
+            <Text key={i} inverse={index === listStart + i} wrap="truncate-end">
+              {fit((index === listStart + i ? "› " : "  ") + label, width)}
+            </Text>
+          ))}
+          {!!listHeight && !!info.length && <Text color="gray">{"─".repeat(Math.min(32, width))}</Text>}
+          {info.slice(infoPage * infoHeight, (infoPage + 1) * infoHeight).map((line, i) => (
+            <Text key={"info" + i} color={i === 0 ? "cyan" : undefined} wrap="truncate-end">
+              {fit(line, width)}
+            </Text>
+          ))}
+        </Box>
+        <Text wrap="truncate-end" color="yellow">
+          {busy.current ? "Checking…" : actions.message || " "}
+        </Text>
+        {page.hints.map((line, i) => (
+          <Text key={i} wrap="truncate-end">
+            {line}
+          </Text>
+        ))}
+      </Box>
+    );
+  }
   if (!onMatrix) {
     const hints: Record<string, string> = {
       history: "↑↓ select  Enter details  u review rollback  Esc back",
       details: "u review rollback  ↑↓ scroll  Esc History",
       changes: review?.restore
         ? "Enter restore  ↑↓ scroll  Esc cancel"
-        : "Enter confirm  i import  k keep  x strict  s/l shared import/keep  Esc back",
+        : review?.refresh && !review.previous
+          ? "Enter confirm  ↑↓ scroll  Esc cancel"
+          : "Enter confirm  i import  k keep  x strict  s/l shared import/keep  Esc back",
       report: "Enter matrix  H History  u review rollback  ↑↓ scroll",
       conflict: "m use draft  l keep disk changes  Esc back",
       quit: "w save current  a save all and exit  d discard  Esc return",
@@ -565,7 +681,7 @@ export function App(options: EditorOptions) {
   const detail =
     selected && harness
       ? rowDetail(selected, harness, editor)
-      : "Tab / Space toggle management · w save · Enter preview";
+      : "Tab / Space toggle management · b groups · w save · Enter preview";
   const instructions =
     mode === "copy"
       ? `Copy ${copy?.names.length} from draft → ${editor.names[sideCursor]} · Enter confirm · Esc back`
@@ -573,7 +689,9 @@ export function App(options: EditorOptions) {
         ? `New profile · ${newName}█`
         : mode === "search"
           ? `Search /${s.query}█`
-          : "Enter Changes  w save  H History  p profiles  / find  i details  ? help  q quit";
+          : "Enter Changes  a actions  I Inbox " +
+            editor.incoming.length +
+            "  + install  S align  ? help  q quit";
   const range = `${count ? cursor + 1 : 0}/${count}`;
   return (
     <Box width={width} height={height} flexDirection="column">
@@ -626,7 +744,14 @@ export function App(options: EditorOptions) {
             : visible.slice(start, start + page).map((row, i) => {
                 const focused = !sidebar && start + i === cursor;
                 const label = row.plugin ? "↳ " + row.plugin.split("@")[0] + "/" + row.name : row.name;
-                const mark = row.diagnostics?.length ? "!" : row.outside ? "+" : " ";
+                const mark =
+                  !row.plugin && editor.marked.has(rowKey(row))
+                    ? "✓"
+                    : row.diagnostics?.length
+                      ? "!"
+                      : row.outside
+                        ? "+"
+                        : " ";
                 return (
                   <Text key={i} wrap="truncate-end">
                     <Text inverse={focused}>
@@ -666,7 +791,9 @@ export function App(options: EditorOptions) {
         {busy.current
           ? "Checking…"
           : flash ||
-            `d/e/C ${eligible.length} filtered · D/E ${counts[s.mainTab]} total · h ${s.harnessTab} · ${range} · /${s.query}`}
+            (s.differences || editor.marked.size
+              ? `${s.differences ? "Differences · " + editor.alignment.source : "All"} · v mark · V clear · S align ${editor.selection.length} · ${range} · /${s.query}`
+              : `d/e/C ${eligible.length} filtered · D/E ${counts[s.mainTab]} total · h ${s.harnessTab} · ${range} · /${s.query}`)}
       </Text>
       <Text wrap="truncate-end">{instructions}</Text>
     </Box>
@@ -681,6 +808,9 @@ function rowDetail(row: MatrixRow, id: HarnessId, editor: Editor) {
     ? "excluded"
     : row.plugin
       ? "inherited " + row.plugin
-      : row.diagnostics?.[0] || row.clients?.[id] || (row.outside ? "outside profile" : "unverified");
+      : s.differences?.get(rowKey(row))?.join(", ") ||
+        row.diagnostics?.[0] ||
+        row.clients?.[id] ||
+        (row.outside ? "outside profile" : "unverified");
   return `${id} · draft ${label(value)} · file ${label(row.flags[id])} · client ${note}`;
 }

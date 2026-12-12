@@ -47,6 +47,7 @@ import {
   removeMcpFromProfile,
 } from "./profile-mcp.ts";
 import { runNumberedMenu } from "./tui/menu.ts";
+import { scanInbox, type SkillSource } from "./inbox.ts";
 import {
   captureProfileFromDiscovery,
   importMcpCatalog,
@@ -111,7 +112,8 @@ function scope(args: Args): Omit<ApplyOptions, "profile"> {
   const harness = args.harness as HarnessId | undefined;
   const external = args.external as ApplyOptions["external"];
   const shared = args.shared as ApplyOptions["shared"];
-  if (harness !== undefined && !HARNESSES.includes(harness)) throw new Error(`Unknown harness: ${harness}`);
+  if (harness !== undefined && !HARNESSES.includes(harness))
+    throw new Error(`Unknown harness: ${harness}`);
   if (external !== undefined && !["import", "keep", "strict"].includes(external))
     throw new Error("Use --external import, keep or strict");
   if (shared !== undefined && !["import", "keep"].includes(shared))
@@ -119,7 +121,13 @@ function scope(args: Args): Omit<ApplyOptions, "profile"> {
   const exclude = args.exclude ? String(args.exclude).split(",") : [];
   if (exclude.some((s) => !/^(skill|mcp|plugin)\/[^/]+$/.test(s)))
     throw new Error("Use --exclude kind/name[,kind/name]");
-  return { harness, external, shared, exclude, project: args.project ? String(args.project) : undefined };
+  return {
+    harness,
+    external,
+    shared,
+    exclude,
+    project: args.project ? String(args.project) : undefined,
+  };
 }
 
 async function change(
@@ -267,7 +275,10 @@ function resources(kind: "skill" | "mcp") {
         },
       }),
       remove: defineCommand({
-        meta: { name: "remove", description: "Remove one resource. Use --apply to update live clients." },
+        meta: {
+          name: "remove",
+          description: "Remove one resource. Use --apply to update live clients.",
+        },
         args: { name: required, ...edit },
         async run({ args }) {
           const profileName = await target(args);
@@ -417,12 +428,13 @@ const main = defineCommand({
     sync: defineCommand({
       meta: {
         name: "sync",
-        description: "Import external skills into a profile. --apply verifies the whole operation.",
+        description:
+          "Import external skills, respecting Inbox exceptions. --apply projects the profile too.",
       },
       args: edit,
       async run({ args }) {
         const name = await target(args);
-        const { harness } = scope(args);
+        const { harness, exclude } = scope(args);
         if (harness && !(await loadConfig()).harnesses[harness])
           throw new Error("Disabled harness " + harness);
         if (harness && args.shared === "import")
@@ -446,6 +458,7 @@ const main = defineCommand({
               profileName: name,
               ids: harness ? [harness] : undefined,
               shared: !harness && args.shared !== "keep",
+              exclude,
             });
             files.blockers.push(...r.conflicts.map((c) => c.detail));
             return formatSyncSharedResult(r);
@@ -453,10 +466,20 @@ const main = defineCommand({
       },
     }),
     watch: defineCommand({
-      meta: { name: "watch", description: "Watch enabled skill roots. --dry-run previews one scan." },
+      meta: {
+        name: "watch",
+        description: "Import new skills, suggest MCP in Inbox. --dry-run previews one scan.",
+      },
       args: {
         profile: edit.profile,
-        apply: edit.apply,
+        sources: {
+          type: "string",
+          description: "Approved incoming roots, e.g. codex,pi,agents (shared)",
+        },
+        apply: {
+          type: "boolean",
+          description: "Project only newly imported skills to selected clients",
+        },
         harness: projection.harness,
         shared: projection.shared,
         ...project,
@@ -464,10 +487,19 @@ const main = defineCommand({
       },
       async run({ args }) {
         const { harness, shared, project } = scope(args);
+        const sources =
+          args.sources === undefined
+            ? undefined
+            : String(args.sources)
+                .split(",")
+                .map((s) => s.trim() as SkillSource);
+        if (sources?.some((s) => s !== "agents" && !HARNESSES.includes(s)))
+          throw new Error("Use --sources agents or comma-separated harness names");
         if (harness) await targetFlags(harness);
         if (harness && shared === "import")
           throw new Error("Shared skills affect other clients. Run sync separately.");
         const dryRun = preview(args);
+        if (dryRun) console.log("DRY-RUN · no files changed");
         const ac = new AbortController();
         const stop = () => ac.abort();
         process.on("SIGINT", stop);
@@ -478,28 +510,17 @@ const main = defineCommand({
             dryRun,
             harness,
             shared: shared !== "keep",
+            sources,
+            project,
             apply: Boolean(args.apply),
             profileName: args.profile ? String(args.profile) : undefined,
-            onSync: async (result, files) => {
-              if (dryRun && files.blockers.length) {
-                process.exitCode = 2;
+            onSync: (result, files, plan) => {
+              if (dryRun && (files.blockers.length || result.conflicts.length)) process.exitCode = 2;
+              console.log(formatSyncSharedResult(result));
+              if (plan) console.log(formatPlan(plan));
+              else
                 for (const message of files.blockers)
                   if (!result.conflicts.some((c) => c.detail === message)) console.error(message);
-              }
-              console.log(formatSyncSharedResult(result));
-              if (args.apply && result.vacated.length && !result.conflicts.length) {
-                const profile = await destinationProfile(result.profileName);
-                if (!(await loadProfileIfExists(profile.name))) await saveProfile(profile);
-                const plan = await planApply({
-                  profile,
-                  project,
-                  harness,
-                  external: "import",
-                  shared: shared ?? (harness ? "keep" : "import"),
-                });
-                if (dryRun && plan.files.blockers.length) process.exitCode = 2;
-                console.log(formatPlan(plan));
-              }
             },
             onError: (err) => {
               if (dryRun) process.exitCode = 1;
@@ -648,7 +669,8 @@ const main = defineCommand({
     "import-mcp": defineCommand({
       meta: {
         name: "import-mcp",
-        description: "Import JSONC and TOML client definitions, replacing detected secrets with references",
+        description:
+          "Import JSONC and TOML client definitions, replacing detected secrets with references",
       },
       args: { overwrite: { type: "boolean" }, ...dry },
       async run({ args }) {
@@ -693,12 +715,19 @@ const main = defineCommand({
       },
     }),
     tui: defineCommand({
-      meta: { name: "tui", description: "Matrix, Changes and History. Enter previews, Enter confirms." },
+      meta: {
+        name: "tui",
+        description:
+          "Inbox (I), install (+), align (S), profiles and History. a opens actions, Enter reviews and confirms.",
+      },
       args: {
         ...dry,
         ...project,
-        menu: { type: "boolean" },
-        profile: { type: "string" },
+        menu: {
+          type: "boolean",
+          description: "Line menu. Type actions for Inbox, install, alignment and profiles.",
+        },
+        profile: { type: "string", description: "Profile to edit and propose for incoming resources" },
         verbose: projection.verbose,
       },
       async run({ args }) {
@@ -714,6 +743,12 @@ const main = defineCommand({
         });
         const profile = await loadProfileIfExists(profileName);
         const opts = {
+          inbox: await scanInbox({
+            profile: profile ?? { name: profileName, skills: {}, mcp: {} },
+            ids: HARNESSES.filter((id) => cfg.harnesses[id]),
+            project: args.project ? String(args.project) : undefined,
+          }),
+          groups: cfg.groups,
           activeProfileName,
           rows,
           profileName,

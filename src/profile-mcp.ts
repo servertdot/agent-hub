@@ -73,6 +73,13 @@ function requirePortable(name: string, server: McpServer) {
     );
 }
 
+export function requirePortableWorkspaceServer(name: string, server: WorkspaceMcpServer) {
+  const { byHarness, preserveHarnessSettings, ...common } = server;
+  if (common.command || common.url) requirePortable(name, common);
+  for (const def of Object.values(byHarness ?? {}))
+    if (!("preserveHarnessSettings" in def)) requirePortable(name, def);
+}
+
 export async function installMcpBatch(
   profileName: string,
   servers: [string, McpServer][],
@@ -178,10 +185,7 @@ export async function copyMcpBetweenProfiles(opts: CopyOptions) {
       continue;
     }
     const flags = copyFlags(source.mcp[name], target.mcp[name], opts.harnesses);
-    const { byHarness, preserveHarnessSettings, ...common } = server;
-    if (common.command || common.url) requirePortable(name, common);
-    for (const def of Object.values(byHarness ?? {}))
-      if (!("preserveHarnessSettings" in def)) requirePortable(name, def);
+    requirePortableWorkspaceServer(name, server);
     const existing = dest.mcpServers[name];
     if (existing && !isDeepStrictEqual(existing, server))
       throw new Error(`MCP conflict: ${name} in ${opts.toProfile}`);

@@ -30,9 +30,12 @@ import {
 } from "./changes.ts";
 import { hubBackupsDir, hubDir, hubStatePath } from "./paths.ts";
 import { checkParents } from "./names.ts";
-import { checkDependencies } from "./dependencies.ts";
+import { checkDependencies, linkedSkillVersion, movedSource } from "./dependencies.ts";
 
-type Step = Pick<Change, "path" | "before" | "after"> & { preparedLink?: string };
+type Step = Pick<Change, "path" | "before" | "after"> & {
+  preparedLink?: string;
+  linkedVersion?: string;
+};
 type Publication = { index: number; original?: string; prepared?: string };
 export type Operation = {
   id: string;
@@ -40,6 +43,8 @@ export type Operation = {
   date: string;
   status: "running" | "completed" | "recovered" | "incomplete";
   steps: Step[];
+  /** A selected client may receive a new package through the same link. */
+  retainedLinks?: { path: string; link: string; source: string; packageVersion: string }[];
   descriptions: string[];
   warnings?: string[];
   failedAt?: string;
@@ -115,7 +120,9 @@ async function saveJournal(op: Operation) {
     await rm(progress(op.id), { force: true }).catch(() => {});
     // Keep the evidence until the recovery itself has been committed.
     if (op.done < op.steps.length)
-      await discardUnusedLinks(op).catch(() => console.warn("Could not clean unused links for " + op.id));
+      await discardUnusedLinks(op).catch(() =>
+        console.warn("Could not clean unused links for " + op.id),
+      );
   }
 }
 
@@ -415,15 +422,24 @@ export function planRestore(op: Operation) {
     const step = op.steps[i]!;
     if (i >= count && !leftStaging(op, i)) continue;
     checkDestination(step.path);
-    if (plan.watch(step.path) === step.before) continue;
-    if (!canReverse(op, i)) {
+    const unchanged = plan.watch(step.path) === step.before;
+    if (!unchanged && !canReverse(op, i)) {
       plan.blockers.push(
         `External change, kept ${step.path}. Compare with the protected backup before retrying.`,
       );
       continue;
     }
+    if (step.linkedVersion) plan.restoredSkillVersions.set(step.path, step.linkedVersion);
+    if (unchanged) continue;
     plan.stage(step.path, previous(op, i));
     plan.descriptions.push("restore " + step.path);
+  }
+  for (const { path, link, source, packageVersion } of op.retainedLinks ?? []) {
+    if (!plan.edits.has(source)) continue;
+    checkDestination(path);
+    if (!stat(path)?.isSymbolicLink() || plan.watch(path) !== link) continue;
+    plan.restoredSkillVersions.set(path, packageVersion);
+    plan.descriptions.push("restore linked package for " + path);
   }
   checkDependencies(plan);
   return plan;
@@ -503,7 +519,10 @@ export async function execute(
     }
     checkDependencies(plan);
     plan.validate();
-    const created = await preflight([...changes.map((c) => c.path), ...dirs.map((p) => join(p, ".check"))]);
+    const created = await preflight([
+      ...changes.map((c) => c.path),
+      ...dirs.map((p) => join(p, ".check")),
+    ]);
     const op: Operation = {
       id: Date.now() + "-" + randomUUID(),
       date: new Date().toISOString(),
@@ -524,8 +543,22 @@ export async function execute(
     }
     try {
       const device = stat(backupDir(op.id))!.dev;
+      const versions = new Map<string, string>();
+      const affected = movedSource(plan.edits.keys());
+      for (const path of plan.requiredSkills) {
+        if (plan.edits.has(path) || !stat(path)?.isSymbolicLink()) continue;
+        const source = affected(path);
+        if (!source) continue;
+        const packageVersion = linkedSkillVersion(path, versions);
+        if (packageVersion)
+          (op.retainedLinks ??= []).push({ path, link: plan.watch(path), source, packageVersion });
+      }
       for (const [i, step] of changes.entries()) {
         if (step.before !== "absent") {
+          if (step.before.startsWith("link:")) {
+            const linked = linkedSkillVersion(step.path, versions);
+            if (linked) op.steps[i]!.linkedVersion = linked;
+          }
           const dest = backup(op.id, i);
           await copyExact(step.path, dest);
           if (!matches(dest, step.before)) throw new StalePlan(step.path);

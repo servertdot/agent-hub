@@ -9,7 +9,7 @@ import {
   statSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { checkDestination, stat, type ChangeSet, type Image } from "./changes.ts";
+import { checkDestination, stat, version, type ChangeSet, type Image } from "./changes.ts";
 import { parseProfileFiles, parseState } from "./config.ts";
 import {
   agentsSkillsPath,
@@ -225,7 +225,16 @@ function isSkillPath(path: string) {
   );
 }
 
-function readableSkill(link: string, imageAt: ReturnType<typeof projectedImages>, plan: ChangeSet) {
+/** A link backup preserves the literal target. Pin its package version too,
+ * sharing the digest across clients that use the same package. */
+export function linkedSkillVersion(path: string, cache: Map<string, string>) {
+  if (!isSkillPath(path) || !existsSync(join(path, "SKILL.md"))) return;
+  const source = realpathSync.native(path);
+  if (!cache.has(source)) cache.set(source, version(source));
+  return cache.get(source);
+}
+
+function readableSkillSource(link: string, imageAt: ReturnType<typeof projectedImages>, plan: ChangeSet) {
   const seen = new Set<string>();
   let path = entry(link);
   while (!seen.has(path)) {
@@ -237,14 +246,14 @@ function readableSkill(link: string, imageAt: ReturnType<typeof projectedImages>
       path = entry(resolve(dirname(path), target));
       continue;
     }
-    if (image && image.type !== "copy") return false;
-    const manifest = join(image?.source ?? path, "SKILL.md");
-    if (!statSync(manifest, { throwIfNoEntry: false })?.isFile()) return false;
+    if (image && image.type !== "copy") return;
+    const source = image?.source ?? path;
+    const manifest = join(source, "SKILL.md");
+    if (!statSync(manifest, { throwIfNoEntry: false })?.isFile()) return;
     accessSync(manifest, constants.R_OK);
     if (!image) plan.watch(manifest);
-    return true;
+    return source;
   }
-  return false;
 }
 
 export function checkDependencies(plan: ChangeSet) {
@@ -256,15 +265,23 @@ export function checkDependencies(plan: ChangeSet) {
   } catch (error) {
     block(error instanceof Error ? error.message : "Invalid active profile");
   }
-  const links = plan.changes.filter(
-    (c) => c.image.type === "copy" && c.after.startsWith("link:") && isSkillPath(c.path),
-  );
-  if (links.length) {
+  const links = new Set(plan.restoredSkillVersions.keys());
+  for (const c of plan.changes)
+    if (c.image.type === "copy" && c.after.startsWith("link:") && isSkillPath(c.path)) links.add(c.path);
+  if (links.size) {
     const images = projectedImages(plan);
-    for (const { path } of links) {
+    for (const path of links) {
       plan.requiredSkills.add(path);
       try {
-        if (readableSkill(path, images, plan)) continue;
+        const source = readableSkillSource(path, images, plan);
+        if (source) {
+          const expected = plan.restoredSkillVersions.get(path);
+          if (expected && (plan.reads.get(source) ?? plan.watch(source)) !== expected)
+            block(
+              `Cannot restore ${path}: linked package ${source} changed. Restore its original version or undo the later package change first.`,
+            );
+          continue;
+        }
       } catch {
         // Missing, cyclic and unreadable targets all require an explicit repair.
       }

@@ -1,7 +1,9 @@
 name: stable
 description: Everyday skills, MCP and user plugins
 # Start empty. Capture your clients with profile save before clearing any projections.
-# Example membership under skills or mcp
+# In 0.3 use I to adopt incoming resources or + to install them.
+# A group such as `groups: { main: [codex, pi] }` belongs in config.yaml.
+# Example expanded membership under skills or mcp
 #   review: { codex: true, pi: true }
 skills: {}
 mcp: {}

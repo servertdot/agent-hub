@@ -13,6 +13,7 @@ import { loadWorkspaceMcpCatalog, resolveDefinition } from "./profile-mcp.ts";
 import { applyClaudePlugins } from "./claude-plugins.ts";
 import { loadConfig, loadProfileIfExists, setActiveProfile, validateWorkspace } from "./config.ts";
 import { syncSharedToActiveProfile } from "./sync-shared.ts";
+import { isProtected, loadDecisions } from "./inbox.ts";
 import {
   HARNESSES,
   ProfileSchema,
@@ -41,8 +42,17 @@ export type ApplyOptions = {
   project?: string;
   exclude?: string[];
   removedMcp?: string;
+  /** A partial projection never activates a profile or reconciles an unrelated row. */
+  only?: Array<{ kind: "skill" | "mcp"; name: string; ids: HarnessId[] }>;
+  /** Watch may import only the exact paths approved by its scan. */
+  incomingPaths?: string[];
 };
-export type ApplyPlan = { files: ChangeSet; results: OpResult[]; targets: HarnessId[]; profile: Profile };
+export type ApplyPlan = {
+  files: ChangeSet;
+  results: OpResult[];
+  targets: HarnessId[];
+  profile: Profile;
+};
 
 function planned(r: OpResult): OpResult {
   if (r.status !== "ok" || r.action === "noop") return r;
@@ -68,8 +78,13 @@ export async function planApply(
     validateWorkspace(profile.name);
     await loadProfileIfExists(profile.name);
     const flags = opts.harnesses ?? (await loadConfig()).harnesses;
-    const targets = HARNESSES.filter((id) => flags[id] && (!opts.harness || opts.harness === id));
-    if (!targets.length)
+    const targets = HARNESSES.filter(
+      (id) =>
+        flags[id] &&
+        (!opts.harness || opts.harness === id) &&
+        (!opts.only || opts.only.some((r) => r.ids.includes(id))),
+    );
+    if (!targets.length && opts.only?.length !== 0)
       throw new Error(`Unknown or disabled harness: ${opts.harness ?? "no enabled targets"}`);
     if (opts.harness && opts.shared === "import")
       throw new Error("Shared skills affect other clients. Run sync separately.");
@@ -79,14 +94,35 @@ export async function planApply(
     const previousCatalog = previous ? await loadWorkspaceMcpCatalog(previous.name) : undefined;
     const results: OpResult[] = [];
     const excluded = new Set(opts.exclude);
-    const ignore = (kind: string, name: string) => excluded.has(kind + "/" + name);
+    const decisions = await loadDecisions();
+    const selected = new Map<string, Set<HarnessId>>();
+    for (const row of opts.only ?? []) {
+      const key = row.kind + "/" + row.name;
+      const ids = selected.get(key) ?? new Set();
+      for (const id of row.ids) ids.add(id);
+      selected.set(key, ids);
+    }
     const warn = (s: string) => {
       if (!files.warnings.includes(s)) files.warnings.push(s);
     };
     const block = (s: string) => {
       if (!files.blockers.includes(s)) files.blockers.push(s);
     };
-    const externalChoice = () => block("Choose --external import, keep or strict for unmanaged resources.");
+    function ignore(kind: "skill" | "mcp" | "plugin", name: string, source?: HarnessId | "agents") {
+      const key = kind + "/" + name;
+      if (excluded.has(key)) return true;
+      if (opts.only) {
+        const ids = selected.get(key);
+        if (!ids || (source && source !== "agents" && !ids.has(source))) return true;
+      }
+      if (source && kind !== "plugin" && isProtected(decisions, kind, name, source)) {
+        warn(`Inbox exception · keep ${source}/${key} (review in Exceptions)`);
+        return true;
+      }
+      return false;
+    }
+    const externalChoice = () =>
+      block("Choose --external import, keep or strict for unmanaged resources.");
     const ws = hubWorkspaceSkillsDir(profile.name);
     const vacated = new Set<string>();
     const kept = new Set<string>();
@@ -108,20 +144,27 @@ export async function planApply(
         inv.live.some((h) => h.skills.length || h.mcp.length) ||
         inv.rows.some((r) => r.kind === "plugin" && r.flags.claude))
     )
-      warn("First setup. Save current installation before cleanup with agent-hub profile save original.");
+      warn(
+        "First setup. Save current installation before cleanup with agent-hub profile save original.",
+      );
 
-    if (!opts.skipWorkspacePrep) {
+    if (!opts.skipWorkspacePrep && (!opts.only || opts.incomingPaths)) {
       const shared = !opts.harness && opts.shared === "import";
-      if (inv.shared.length && !shared) {
+      const sharedRows = inv.shared.filter((ref) => !ignore("skill", ref.name, "agents"));
+      if (inv.shared.length && !shared && (!opts.only || opts.incomingPaths)) {
         warn(
           `Shared skills affect other clients. Kept ${agentsSkillsPath()} (${inv.shared.map((s) => s.name).join(", ")}).`,
         );
-        if (!opts.harness && !opts.shared) block("Choose --shared import or keep.");
+        if (sharedRows.length && !opts.harness && !opts.shared) block("Choose --shared import or keep.");
       }
-      if (shared && stat(agentsSkillsPath())?.isSymbolicLink())
+      if (shared && sharedRows.length && stat(agentsSkillsPath())?.isSymbolicLink())
         block("Shared root is linked. Use migrate or --shared keep.");
-      for (const ref of [...(shared ? inv.shared : []), ...inv.live.flatMap((h) => h.skills)]) {
-        if (ignore("skill", ref.name) || !stat(ref.path)?.isDirectory()) continue;
+      const live = inv.live.flatMap((h) =>
+        h.skills.filter((ref) => !ignore("skill", ref.name, h.ad.id)),
+      );
+      for (const ref of [...(shared ? sharedRows : []), ...live]) {
+        if (opts.incomingPaths && !opts.incomingPaths.includes(ref.path)) continue;
+        if (!stat(ref.path)?.isDirectory()) continue;
         if (stat(dirname(ref.path))?.isSymbolicLink()) {
           block(`Linked skills root, kept ${ref.path}`);
           continue;
@@ -147,6 +190,8 @@ export async function planApply(
           ids: targets,
           shared,
           candidates: moves,
+          scoped: !!opts.incomingPaths,
+          exclude: opts.exclude,
           strict: opts.external === "strict",
         });
         results.push(...workspaceOpsAsResults(sync.ops));
@@ -154,7 +199,7 @@ export async function planApply(
         for (const c of sync.conflicts) for (const path of c.paths) kept.add(path);
       }
       // A workspace link might still be a source for a disabled or out-of-scope client.
-      if (!opts.harness)
+      if (!opts.harness && !opts.only)
         for (const ref of inv.workspace) {
           if (
             ignore("skill", ref.name) ||
@@ -164,7 +209,8 @@ export async function planApply(
             continue;
           if (
             HARNESSES.some(
-              (id) => !targets.includes(id) && stat(join(harnessSkillDir(id), ref.name))?.isSymbolicLink(),
+              (id) =>
+                !targets.includes(id) && stat(join(harnessSkillDir(id), ref.name))?.isSymbolicLink(),
             )
           )
             continue;
@@ -176,7 +222,7 @@ export async function planApply(
 
     const sources = new Map<string, string>();
     for (const [name, enabled] of Object.entries(profile.skills)) {
-      if (ignore("skill", name) || !targets.some((id) => enabled[id])) continue;
+      if (!targets.some((id) => enabled[id] && !ignore("skill", name, id))) continue;
       const dest = join(ws, name);
       let source = await resolveSkillSource(name, profile.name);
       if (!source) {
@@ -213,10 +259,11 @@ export async function planApply(
         ...Object.keys(profile.skills),
       ])) {
         const dest = join(harnessSkillDir(id), name);
-        if (kept.has(dest) || ignore("skill", name)) continue;
+        if (kept.has(dest) || ignore("skill", name, id)) continue;
+        if (files.edits.get(dest)?.image.type === "absent") vacated.add(dest);
         const enabled = profile.skills[name]?.[id] === true;
         const st = stat(dest);
-        if (st?.isSymbolicLink()) {
+        if (st?.isSymbolicLink() && !vacated.has(dest)) {
           files.watch(dest);
           const moved = moving(dest);
           const retarget =
@@ -243,13 +290,16 @@ export async function planApply(
         result.paths = [dest, ...(enabled && sources.has(name) ? [sources.get(name)!] : [])];
         result.before = st?.isSymbolicLink() ? readlinkSync(dest) : st ? "package" : "absent";
         result.after = enabled ? (sources.get(name) ?? "missing") : "absent";
-        if (result.action !== "noop" && st?.isSymbolicLink())
+        if (enabled && result.action === "noop" && files.edits.has(result.after)) {
+          result.action = "enable";
+          result.detail = `Package version changes through ${dest} → ${result.after}`;
+        } else if (result.action !== "noop" && st?.isSymbolicLink())
           result.detail = `${dest} · ${result.before} → ${result.after}`;
         results.push(result);
       }
 
       for (const name of new Set([...mcp.map((m) => m.name), ...Object.keys(profile.mcp)])) {
-        if (ignore("mcp", name)) continue;
+        if (ignore("mcp", name, id)) continue;
         const enabled = profile.mcp[name]?.[id] === true;
         const current = mcp.find((m) => m.name === name);
         const file = harnessPaths(id).mcpFiles[0]!;
@@ -258,7 +308,7 @@ export async function planApply(
         // A global catalog default alone is not a saved setting for this profile.
         const entry = enabled
           ? resolveDefinition(local, id, inv.global.mcpServers[name])
-          : current && profile.mcp[name]
+          : current && profile.mcp[name] && !opts.only
             ? resolveDefinition(local, id)
             : undefined;
         if (
@@ -311,7 +361,7 @@ export async function planApply(
         if (current || enabled) warn(`${id}/${name} client ${result.client}`);
         results.push(result);
       }
-      if (id === "claude") {
+      if (id === "claude" && !opts.only) {
         const desired = { ...profile.plugins };
         for (const r of inv.rows)
           if (r.kind === "plugin" && ignore("plugin", r.name)) desired[r.name] = r.flags;
@@ -332,7 +382,7 @@ export async function planApply(
       warn(
         `Explicitly excluded ${[...excluded].join(", ")} for this apply only. Active profile unchanged.`,
       );
-    if (!opts.harness && !excluded.size && inv.active !== profile.name) {
+    if (!opts.harness && !opts.only && !excluded.size && inv.active !== profile.name) {
       await setActiveProfile(profile.name);
       results.push({
         harness: "workspace",

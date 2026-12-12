@@ -57,7 +57,9 @@ async function terminal(f: Awaited<ReturnType<typeof fixture>>, ...args: string[
         return Bun.stripANSI(output.split("\x1b[2J").at(-1)!).replaceAll("\r", "");
       }
     } while (Date.now() - start < 2500 && proc.exitCode === null);
-    throw new Error(`Expected ${wait} after ${JSON.stringify(key)}\n${Bun.stripANSI(output).slice(-1800)}`);
+    throw new Error(
+      `Expected ${wait} after ${JSON.stringify(key)}\n${Bun.stripANSI(output).slice(-1800)}`,
+    );
   }
   return {
     send,
@@ -72,7 +74,10 @@ async function terminal(f: Awaited<ReturnType<typeof fixture>>, ...args: string[
 test("Node PTY · 56 skills, six clients, resize, filtered actions, simulated save/copy/create with zero writes", async () => {
   const f = await fixture();
   await f.put("hub/config.yaml", { harnesses: flags(...HARNESSES) });
-  await f.put("hub/profiles/A.yaml", { name: "A", mcp: { docs: flags("cursor"), tasks: flags("cursor") } });
+  await f.put("hub/profiles/A.yaml", {
+    name: "A",
+    mcp: { docs: flags("cursor"), tasks: flags("cursor") },
+  });
   await f.put("hub/profiles/B.yaml", { name: "B" });
   for (let i = 1; i <= 56; i++)
     await f.put(`hub/workspaces/A/skills/item-${String(i).padStart(2, "0")}/SKILL.md`, "test");
@@ -311,3 +316,148 @@ for (const action of ["add", "replace"] as const) {
     );
   }
 }
+
+test("Node PTY · Inbox, undo local exceptions and install one MCP from a file on two targets", async () => {
+  const f = await fixture();
+  await f.put("hub/config.yaml", { harnesses: flags("cursor", "codex", "pi") });
+  await f.put("hub/profiles/A.yaml", { name: "A" });
+  await f.put(".cursor/skills/foreign/SKILL.md", "external");
+  await f.put(".codex/config.toml", '[mcp_servers.other]\ncommand = "other"\n');
+  await f.put("project/list.jsonc", {
+    mcpServers: {
+      first: { command: "first" },
+      wanted: { command: "wanted", description: "Second server" },
+      last: { command: "last" },
+    },
+  });
+  const { send, close } = await terminal(f);
+  try {
+    await send("", "I Inbox 2");
+    const initial = await f.tree();
+    await send("a", "Inbox and exceptions");
+    const inbox = await send("\r", "Inbox · 2");
+    expect(inbox).toContain("skill/foreign");
+    expect(inbox).toContain("mcp/other");
+    await send("l", "Changes · local");
+    await send("\x1b", "Enter Changes");
+    expect(await f.tree()).toEqual(initial);
+    await send("I", "Inbox · 2");
+    await send("l", "Changes · local");
+    await send("\r", "Files verified");
+    await send("\r", "Enter Changes");
+    await send("I", "Inbox · 1");
+    await send("x", "Exceptions · 1");
+    await send("u", "Undo exception");
+    await send("\r", "Files verified");
+    await send("\r", "I Inbox 2");
+    await send("+", "choose a source");
+    await send("m", "MCP file");
+    await send("list.jsonc", "list.jsonc");
+    await send("\r", "0/3 selected");
+    await send("\x1b[B", "Second server");
+    await send(" ", "1/3 selected");
+    await send("1", "1[ ] cursor");
+    const plan = await send("a", "Install and apply");
+    expect(plan).toContain("codex/mcp/wanted");
+    expect(plan).toContain("pi/mcp/wanted");
+    expect(plan).not.toContain("cursor/mcp/wanted");
+    await send("\r", "Files verified");
+    expect(parse(await f.read("hub/profiles/A.yaml")).mcp).toEqual({ wanted: flags("codex", "pi") });
+    expect(JSON.parse(await f.read(".pi/agent/mcp.json")).mcpServers).toEqual({
+      wanted: { command: "wanted" },
+    });
+    expect(await f.read(".cursor/skills/foreign/SKILL.md")).toBe("external");
+  } finally {
+    await close();
+    await f.clean();
+  }
+}, 20000);
+
+test("Node PTY · narrow alignment keeps the focused row, excludes hidden marks and rechecks the source", async () => {
+  const f = await fixture();
+  await f.put("hub/config.yaml", {
+    harnesses: flags("claude", "codex", "pi"),
+    groups: { main: ["claude", "pi"] },
+  });
+  await f.put("hub/profiles/A.yaml", { name: "A" });
+  for (let i = 1; i <= 50; i++)
+    await f.put(".codex/skills/demo-" + String(i).padStart(2, "0") + "/SKILL.md", "original");
+  const { send, close } = await terminal(f);
+  try {
+    await send("", "I Inbox 50");
+    await send("v", "✓demo-01");
+    await send("G", "50/50");
+    await send("\x1b[A", "49/50");
+    await send("v", "✓demo-49");
+    await send("\x1b[A", "48/50");
+    await send("v", "✓demo-48");
+    await send("\x1b[A", "47/50");
+    const marked = await send("v", "✓demo-47");
+    expect(marked.trimEnd().split("\n").length).toBeLessThanOrEqual(24);
+    await send("/", "Search");
+    await send("demo-4", "1/10");
+    await send("\r", "S align 3");
+    await send("S", "Align · 3 visible");
+    await send("s", "Source  claude");
+    await send("s", "Source  codex");
+    await send("g", "Group · main");
+    await send("f", "Differences · codex");
+    await send("S", "Align · 3 visible");
+    await send("\r", "Align 3 · codex → claude, pi");
+    await f.put(".codex/skills/demo-47/SKILL.md", "new");
+    const before = await f.tree();
+    await send("\r", "Files changed");
+    expect(await f.tree()).toEqual(before);
+    await send("\r", "Files verified");
+    for (const path of [".pi/agent/skills", ".claude/skills"]) {
+      expect(Object.keys(await f.tree(join(f.root, path))).sort()).toEqual([
+        "demo-47",
+        "demo-48",
+        "demo-49",
+      ]);
+      expect(await f.read(path + "/demo-47/SKILL.md")).toBe("new");
+    }
+    expect((await f.tree())[".codex"]).toEqual(before[".codex"]);
+  } finally {
+    await close();
+    await f.clean();
+  }
+}, 20000);
+
+test("Node PTY · previous uses saved profile, separate unsaved edits and rollback remain available", async () => {
+  const f = await fixture();
+  await f.put("hub/config.yaml", { harnesses: flags("pi") });
+  await f.put("hub/profiles/A.yaml", { name: "A", skills: { kit: flags("pi") } });
+  await f.put("hub/workspaces/A/skills/kit/SKILL.md", "original");
+  expect((await f.run(["apply", "A"])).code).toBe(0);
+  const { send, close } = await terminal(f);
+  try {
+    await send("", "Enter Changes");
+    await send("N", "Duplicate A");
+    await send("other");
+    await send("\r", "Changes · Duplicate");
+    await send("\r", "Files verified");
+    await send("\r", "✎ other");
+    await f.put("hub/workspaces/other/skills/kit/SKILL.md", "other");
+    await send("P", "Compare · other");
+    await send("\r", "SKILL.md");
+    await send("\x1b", "Enter Changes");
+    await send("\r", "Changes · other");
+    await send("\r", "Files verified");
+    expect(await f.read(".pi/agent/skills/kit/SKILL.md")).toBe("other");
+    await send("\r", "Enter Changes");
+    await send(" ", "1 staged");
+    await send("B", "Return to saved A");
+    await send("\r", "Files verified");
+    await send("\r", "drafts other");
+    expect(await f.read(".pi/agent/skills/kit/SKILL.md")).toBe("original");
+    expect(parse(await f.read("hub/profiles/other.yaml")).skills.kit.pi).toBe(true);
+    await send("H", "History");
+    await send("u", "Rollback");
+    await send("\r", "Restored");
+    expect(await f.read(".pi/agent/skills/kit/SKILL.md")).toBe("other");
+  } finally {
+    await close();
+    await f.clean();
+  }
+}, 20000);

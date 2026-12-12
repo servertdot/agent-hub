@@ -28,7 +28,7 @@ import {
 } from "./paths.ts";
 import { loadWorkspaceMcpCatalog } from "./profile-mcp.ts";
 import { HARNESSES, type HarnessId, type MatrixRow, type Profile, type SkillRef } from "./types.ts";
-import { entries, original, readText, stat } from "./changes.ts";
+import { currentChanges, entries, original, readText, stat } from "./changes.ts";
 import { checkedName, within } from "./names.ts";
 
 export async function discoverLiveSkills(ads: ReturnType<typeof enabledAdapters>, includeShared = false) {
@@ -73,6 +73,8 @@ export function clientNote(id: HarnessId, project?: string, enabled = true) {
 }
 
 export function isHubLink(path: string) {
+  const image = currentChanges()?.edits.get(resolve(path))?.image;
+  if (image) return image.type === "link" && within(hubDir(), image.target);
   return stat(path)?.isSymbolicLink() && within(hubDir(), resolve(dirname(path), readlinkSync(path)));
 }
 

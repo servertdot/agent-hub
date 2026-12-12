@@ -457,6 +457,40 @@ test("a rollback checks the manifest itself and rejects a package edited after p
   expect(await readdir(join(link, ".."))).toEqual([]);
 });
 
+test("History pins the entire package behind chained links without backing it up on every switch", async () => {
+  const link = join(f.root, ".codex/skills/demo");
+  const workspace = join(f.root, "hub/workspaces/p/skills/demo");
+  const pkg = "hub/library/skills/demo";
+  const script = join(f.root, pkg, "bin/run");
+  await f.put(pkg + "/SKILL.md", "same");
+  await f.put(pkg + "/bin/run", "SECRET_MARKER");
+  await chmod(script, 0o755);
+  await mkdir(join(link, ".."), { recursive: true });
+  await mkdir(join(workspace, ".."), { recursive: true });
+  await symlink("../../hub/workspaces/p/skills/demo", link);
+  await symlink("../../../library/skills/demo", workspace);
+  const files = new ChangeSet("switch");
+  files.stage(link, { type: "absent" });
+  await execute(files);
+  const op = (await history())[0]!;
+  expect(op.steps[0]?.linkedVersion).toStartWith("tree:");
+  expect(op.bytes).toBe(Buffer.byteLength("../../hub/workspaces/p/skills/demo"));
+  expect(JSON.stringify(op)).not.toContain("SECRET_MARKER");
+  const preview = planRestore(op);
+  expect(preview.blockers).toEqual([]);
+  await chmod(script, 0o644);
+  await expect(execute(preview, { restore: op })).rejects.toThrow("Changed since preview");
+  const before = await f.tree();
+  const blocked = await f.run(["rollback", op.id]);
+  expect(blocked.code).toBe(2);
+  expect(blocked.out).toContain(".codex/skills/demo");
+  expect(blocked.out).toContain("original version");
+  expect(await f.tree()).toEqual(before);
+  await chmod(script, 0o755);
+  await execute(planRestore(op), { restore: op });
+  expect(await f.read(".codex/skills/demo/bin/run")).toBe("SECRET_MARKER");
+});
+
 test("a newly linked skills root blocks a removal at confirmation", async () => {
   await f.put("hub/config.yaml", { harnesses: flags("codex") });
   await f.put("project/foo/SKILL.md", "in use");
@@ -497,7 +531,9 @@ for (const dropProgress of [false, true]) {
       const plan = await planApply({profile: await loadProfile("p")});
       await execute(plan.files,{afterPublish:step=>{if(step.path.endsWith("/b"))process.exit(77)}});
     `;
-      expect(await Bun.spawn([process.execPath, "-e", script], { env: f.env, cwd: f.cwd }).exited).toBe(77);
+      expect(await Bun.spawn([process.execPath, "-e", script], { env: f.env, cwd: f.cwd }).exited).toBe(
+        77,
+      );
       const op = (await history())[0]!;
       expect(op.done).toBe(1);
       expect(await f.read(".codex/skills/a/SKILL.md")).toBe("new-a");
@@ -550,4 +586,27 @@ test("a client sharing a previously empty root after preview prevents publicatio
   const before = await f.tree();
   await expect(execute(plan.files)).rejects.toThrow(".pi/agent/skills/demo");
   expect(await f.tree()).toEqual(before);
+});
+
+test("in-place package replacement rolls back through the reviewed link but blocks a new dependent", async () => {
+  await f.put("hub/profiles/p.yaml", { name: "p", skills: { kit: flags("codex") } });
+  await f.put("hub/workspaces/p/skills/kit/SKILL.md", "original");
+  await f.put("hub/workspaces/p/skills/kit/bin/run", "old");
+  await f.put("project/kit/SKILL.md", "replacement");
+  const dest = join(f.root, "hub/workspaces/p/skills/kit");
+  expect((await f.run(["apply", "p"])).code).toBe(0);
+  const out = await f.run(["tui", "--menu"], "+\ns\nkit\n4\nr\na\na\nq\n");
+  expect(out.out).toContain("Package version changes through");
+  expect(await f.read(".codex/skills/kit/SKILL.md")).toBe("replacement");
+  const op = (await history())[0]!;
+  expect(planRestore(op).blockers).toEqual([]);
+  const other = join(f.root, ".pi/agent/skills/kit");
+  await mkdir(join(f.root, ".pi/agent/skills"), { recursive: true });
+  await symlink(dest, other);
+  expect(planRestore(op).blockers.join(" ")).toContain(other);
+  await rm(other);
+  expect((await f.run(["rollback"])).code).toBe(0);
+  expect(await f.read(".codex/skills/kit/bin/run")).toBe("old");
+  expect((await f.run(["rollback"])).code).toBe(0);
+  expect(await f.read(".codex/skills/kit/SKILL.md")).toBe("replacement");
 });

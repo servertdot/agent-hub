@@ -157,12 +157,17 @@ async function readMigrationState() {
   return parseState(await readText(hubStatePath()));
 }
 
-export function parseState(raw?: string): { activeProfile?: string; migratedSkills?: MigrationSkills } {
+export function parseState(raw?: string): {
+  activeProfile?: string;
+  previousProfile?: string;
+  migratedSkills?: MigrationSkills;
+} {
   if (raw === undefined) return {};
   try {
     const state = JSON.parse(raw);
     if (!state || typeof state !== "object" || Array.isArray(state) || state.version > 1) throw new Error();
     if (state.activeProfile !== undefined) checkedName(state.activeProfile);
+    if (state.previousProfile !== undefined) checkedName(state.previousProfile);
     for (const name of Object.keys(state.migratedSkills ?? {})) checkedName(name);
     return state;
   } catch {
@@ -178,6 +183,7 @@ export async function setActiveProfile(name: string) {
     JSON.stringify(
       {
         ...state,
+        previousProfile: state.activeProfile,
         activeProfile: checkedName(name, "profile"),
         updatedAt: new Date().toISOString(),
       },
@@ -208,4 +214,9 @@ export async function rememberMigrationSkills(
 
 export async function getActiveProfile() {
   return (await readMigrationState()).activeProfile;
+}
+
+/** The last full activation. Re-applying or projecting a single client leaves it intact. */
+export async function getPreviousProfile() {
+  return (await readMigrationState()).previousProfile;
 }

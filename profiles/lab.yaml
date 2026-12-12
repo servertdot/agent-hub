@@ -1,6 +1,8 @@
 name: lab
 description: Experimental workspace for selected clients
 # Enable Antigravity management in Harnesses before selecting it here.
+# Use N to duplicate the open profile including its private workspace.
+# Use P to compare and transfer selected differences into this profile.
 # Example membership under mcp for a server defined in workspaces/lab/mcp.yaml
 #   demo: { antigravity: true }
 skills: {}

@@ -31,6 +31,7 @@ export type ViewState = {
   /** Active top tab — skills, MCP, or harness enable list. */
   mainTab: MainTab;
   query: string;
+  differences?: Map<string, string[]>;
   sort: SortMode;
   /** Working profile name (saved / applied under this name). */
   profileName: string;
@@ -166,7 +167,8 @@ export function setKindFlags(
   wholeTab = false,
 ): ViewState {
   const staged = new Map(state.staged);
-  for (const row of visibleRows({ ...state, mainTab: kind, query: wholeTab ? "" : state.query })) {
+  for (const row of visibleRows({ ...state, mainTab: kind, query: wholeTab ? "" : state.query,
+    differences: wholeTab ? undefined : state.differences })) {
     if (row.kind !== kind || row.plugin) continue;
     for (const h of harnesses) {
       if (row.kind === "plugin" && h !== "claude") continue;
@@ -228,6 +230,7 @@ export function visibleRows(state: ViewState): MatrixRow[] {
   const q = state.query.trim().toLowerCase();
   const filtered = state.rows.filter((r) => {
     if (r.kind !== kind) return false;
+    if (state.differences && kind !== "plugin" && (r.plugin || !state.differences.has(kind + "/" + r.name))) return false;
     if (state.harnessTab !== "all" && r.flags[state.harnessTab] === undefined) {
       const h = state.harnessTab;
       if (

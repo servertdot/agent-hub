@@ -1,10 +1,12 @@
 import { readText } from "./changes.ts";
 import { extname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parse as yaml } from "yaml";
 import { parse, type ParseError } from "jsonc-parser";
 import { getStaticTOMLValue, parseTOML } from "toml-eslint-parser";
 import { McpServerSchema, type HarnessId, type McpServer } from "./types.ts";
 import { checkedName } from "./names.ts";
+import { isSameNameEnvRef } from "./secrets.ts";
 
 export function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -49,7 +51,9 @@ export function normalizeServer(name: string, raw: unknown): McpServer {
         Object.hasOwn(Object.prototype, v)
       )
         throw invalid();
-      if (Object.hasOwn(env, v) && env[v] !== "$" + v) throw invalid();
+      const explicit = env[v];
+      if (Object.hasOwn(env, v) && (typeof explicit !== "string" || !isSameNameEnvRef(v, explicit)))
+        throw invalid();
       env[v] = "$" + v;
     }
     if (Object.keys(env).length) input.env = env;
@@ -59,13 +63,69 @@ export function normalizeServer(name: string, raw: unknown): McpServer {
   return parsed.data;
 }
 
-export function checkSupport(name: string, server: McpServer, id: HarnessId) {
-  if (server.type === "sse" && (id === "codex" || id === "antigravity")) {
-    throw new Error(`MCP "${name}": SSE transport unsupported by ${id}. Select HTTP or another target.`);
+/** A malformed live entry can still be kept locally. Input to be installed
+ * always goes through the throwing validator above. */
+export function liveDefinition(name: string, raw: unknown) {
+  if (raw === undefined) return;
+  try {
+    return normalizeServer(name, raw);
+  } catch {
+    return;
   }
 }
 
-export async function readMcpInput(path: string, name?: string): Promise<[string, McpServer][]> {
+export function unsupportedTransport(server: McpServer, id: HarnessId) {
+  if (server.type === "sse" && (id === "codex" || id === "antigravity")) return "SSE";
+}
+
+export function checkSupport(name: string, server: McpServer, id: HarnessId) {
+  const transport = unsupportedTransport(server, id);
+  if (transport)
+    throw new Error(
+      `MCP "${name}": ${transport} transport unsupported by ${id}. Select HTTP or another target.`,
+    );
+}
+
+function canonicalReferences(value: string) {
+  // Keep the braces so that ${NAME}suffix stays distinct from $NAMEsuffix.
+  return value.replace(
+    /(?<![\\$])\$(?:\{(?:env:)?([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (_, braced, plain) => "${" + (braced ?? plain) + "}",
+  );
+}
+
+/** Connection equality is independent of native defaults, key order and the
+ * spelling of environment references. JSON adapters inherit same-name env
+ * references from the parent and omit them from the projected document. */
+export function canonicalServer(server: McpServer, id?: HarnessId): McpServer {
+  const out: McpServer = {};
+  if (server.command) out.command = canonicalReferences(server.command);
+  if (server.url) out.url = canonicalReferences(server.url);
+  if (server.cwd !== undefined) out.cwd = canonicalReferences(server.cwd);
+  if (server.args?.length) out.args = server.args.map(canonicalReferences);
+  if (server.type === "sse") out.type = "sse";
+  for (const key of ["env", "headers"] as const) {
+    const entries = Object.entries(server[key] ?? {})
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .filter(
+        ([name, value]) => key !== "env" || !id || id === "codex" || !isSameNameEnvRef(name, value),
+      )
+      .map(([name, value]) => [name, canonicalReferences(value)]);
+    if (entries.length) out[key] = Object.fromEntries(entries);
+  }
+  return out;
+}
+
+export function mcpDifferences(left: McpServer, right: McpServer, id?: HarnessId): string[] {
+  const a = canonicalServer(left, id);
+  const b = canonicalServer(right, id);
+  const fields = Object.keys(McpServerSchema.shape) as (keyof McpServer)[];
+  return fields.filter((key) => !isDeepStrictEqual(a[key], b[key]));
+}
+
+/** Return raw entries only to the input boundary. A wizard can validate
+ * individual choices while the CLI continues to validate the whole batch. */
+export async function readMcpEntries(path: string, name?: string): Promise<[string, unknown][]> {
   const text = await readText(path);
   if (text === undefined) throw new Error("MCP input not found: " + path);
   const ext = extname(path).toLowerCase();
@@ -84,13 +144,15 @@ export async function readMcpInput(path: string, name?: string): Promise<[string
     throw new Error(`Invalid MCP object: ${path}`);
   if (!("mcpServers" in raw || "mcp_servers" in raw)) {
     if (!name) throw new Error("Pass --name for a single MCP definition");
-    return [[name, normalizeServer(name, raw)]];
+    return [[checkedName(name, "MCP"), raw]];
   }
   const servers = raw.mcpServers ?? raw.mcp_servers;
   if (!record(servers) || !Object.keys(servers).length)
     throw new Error(`Expected MCP definitions in ${path}`);
   if (name && !Object.hasOwn(servers, name)) throw new Error(`MCP "${name}" not found in ${path}`);
-  return Object.entries(servers)
-    .filter(([key]) => !name || key === name)
-    .map(([key, value]) => [key, normalizeServer(key, value)]);
+  return Object.entries(servers).filter(([key]) => !name || key === name);
+}
+
+export async function readMcpInput(path: string, name?: string): Promise<[string, McpServer][]> {
+  return (await readMcpEntries(path, name)).map(([key, value]) => [key, normalizeServer(key, value)]);
 }

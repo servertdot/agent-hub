@@ -1,6 +1,6 @@
 {
   "name": "ahub-cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "CLI + TUI to manage skills and MCP servers across Cursor, Claude Code, Codex, pi, OMP, and Antigravity from one place.",
   "type": "module",
   "bin": {

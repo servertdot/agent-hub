@@ -61,6 +61,7 @@ export class ChangeSet {
   readonly edits = new Map<string, Change>();
   readonly directories = new Set<string>();
   readonly requiredSkills = new Set<string>();
+  readonly restoredSkillVersions = new Map<string, string>();
   readonly reads = new Map<string, string>();
   readonly listings = new Map<string, string>();
   readonly texts = new Map<string, string | undefined>();
@@ -74,6 +75,7 @@ export class ChangeSet {
     for (const [path, change] of this.edits) next.edits.set(path, change);
     for (const path of this.directories) next.directories.add(path);
     for (const path of this.requiredSkills) next.requiredSkills.add(path);
+    for (const [path, hash] of this.restoredSkillVersions) next.restoredSkillVersions.set(path, hash);
     for (const [path, text] of this.texts) next.texts.set(path, text);
     for (const [path, value] of this.reads) next.reads.set(path, value);
     for (const [path, value] of this.listings) next.listings.set(path, value);
@@ -142,15 +144,17 @@ function listing(path: string) {
 }
 
 /** Path to the original package behind a planned move/copy. */
-export function original(path: string): string | undefined {
+export function original(path: string, hops = 0): string | undefined {
   const plan = currentChanges();
   if (!plan) return path;
+  if (hops >= 40) throw new Error("Circular planned skill link: " + path);
   let parent = resolve(path);
   while (parent !== dirname(parent)) {
     const image = plan.edits.get(parent)?.image;
     if (image?.type === "absent" || image?.type === "directory") return undefined;
     if (image?.type === "copy") return join(image.source, resolve(path).slice(parent.length));
-    if (image?.type === "link") return join(image.target, resolve(path).slice(parent.length));
+    if (image?.type === "link")
+      return original(join(image.target, resolve(path).slice(parent.length)), hops + 1);
     parent = dirname(parent);
   }
   return path;

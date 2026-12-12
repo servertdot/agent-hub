@@ -3,6 +3,8 @@ import { stdin, stdout } from "node:process";
 import { clientFound, hasConfiguration } from "../adapters/index.ts";
 import { HARNESSES } from "../types.ts";
 import { StalePlan } from "../changes.ts";
+import { rowKey } from "../alignment.ts";
+import { Actions, shortcuts } from "./actions.ts";
 import { operationDetails, findOperation, history, operationTitle, type Operation } from "../history.ts";
 import { Editor, MergeConflict, reviewRestore, type EditorOptions, type Review } from "./editor.ts";
 import {
@@ -20,6 +22,8 @@ import {
 
 export async function runNumberedMenu(options: EditorOptions) {
   const editor = new Editor(options);
+  const actions = new Actions(editor);
+  let inActions = false;
   const rl = createInterface({ input: stdin, output: stdout, terminal: !!stdin.isTTY });
   const lines = rl[Symbol.asyncIterator]();
   const print = (s: string) => stdout.write(s + "\n");
@@ -35,7 +39,9 @@ export async function runNumberedMenu(options: EditorOptions) {
       const cols = editor.columns;
       if (col >= cols.length) col = 0;
       const selected = cols[col];
-      const eligible = visible.filter((r) => !r.plugin && (r.kind !== "plugin" || cols.includes("claude")));
+      const eligible = visible.filter(
+        (r) => !r.plugin && (r.kind !== "plugin" || cols.includes("claude")),
+      );
       print(
         `\n${editor.dryRun ? "DRY-RUN · " : ""}agent-hub · active ${editor.active ?? "(none)"} · editing ${s.profileName}${editor.dirty ? "*" : ""} · drafts ${[...(s.drafts?.keys() ?? [])].join(", ") || "-"}`,
       );
@@ -45,8 +51,17 @@ export async function runNumberedMenu(options: EditorOptions) {
       else if (review) {
         print(review.lines.join("\n"));
         print(
-          "a/Enter confirm · q cancel · i import skills · k keep local · x strict · s/l import/keep shared",
+          (review.refresh && !review.previous) || review.restore
+            ? "a/Enter confirm · q cancel"
+            : "a/Enter confirm · q cancel · i import skills · k keep local · x strict · s/l import/keep shared",
         );
+      } else if (inActions) {
+        print(actions.page.title);
+        actions.page.items.forEach((item, i) =>
+          print((i === actions.index ? "› " : "  ") + (i + 1) + " " + item),
+        );
+        print([...actions.info, ...actions.page.hints, actions.message].join("\n"));
+        if (!actions.page.submit) print("up/down or row # · space mark · Enter open · q back");
       } else {
         print(
           `1 Skills  2 MCP  3 Plugins  4 Harnesses · ${mainTabLabel(s.mainTab)} · filter /${s.query} · scope ${s.harnessTab} · column ${selected ?? "-"}`,
@@ -65,12 +80,17 @@ export async function runNumberedMenu(options: EditorOptions) {
               return `${flag === undefined ? "-" : Number(flag)}/${r.flags[h] === undefined ? "-" : Number(r.flags[h])}`;
             });
             print(
-              `${i + 1}  ${r.name}  ${cells.join("  ")}  ${r.plugin ? "inherited · " + r.plugin : r.diagnostics?.join(", ") || r.owner || ""}`,
+              `${i + 1}  ${r.name}  ${cells.join("  ")}  ${r.plugin ? "inherited · " + r.plugin : r.diagnostics?.join(", ") || r.owner || ""}` +
+                (editor.marked.has(rowKey(r)) ? " ✓" : "") +
+                (s.differences?.get(rowKey(r))?.join(", ") ?? ""),
             );
           });
         }
         print(
           `n # toggle · d/e/C ${eligible.length} filtered · D/E tab · h scope · col · /text · w save · a Changes · H History · ? help · q quit`,
+        );
+        print(
+          `actions · I Inbox ${editor.incoming.length} · + install · v # mark · V clear · f differences ${s.differences ? "on" : "off"} · S align · b groups · N duplicate · P compare · B previous`,
         );
       }
       stdout.write("> ");
@@ -115,13 +135,33 @@ export async function runNumberedMenu(options: EditorOptions) {
             } catch (err) {
               if (!(err instanceof StalePlan)) throw err;
               print(err.message);
-              review = current.restore ? reviewRestore(current.restore) : await editor.review();
+              review = undefined;
+              review = await editor.rebuild(current);
             }
-          } else if (!review.restore && ["i", "k", "x", "s", "l"].includes(line)) {
+          } else if (
+            !review.restore &&
+            (!review.refresh || review.previous) &&
+            ["i", "k", "x", "s", "l"].includes(line)
+          ) {
             if (line === "s" || line === "l") editor.shared = line === "s" ? "import" : "keep";
             else editor.external = line === "i" ? "import" : line === "x" ? "strict" : "keep";
-            review = await editor.review();
+            review = await editor.rebuild(review);
           }
+          continue;
+        }
+        if (inActions || line === "actions" || (line !== "a" && shortcuts.some((key) => key === line))) {
+          if (inActions && !actions.page.submit && /^row \d+$/.test(line)) {
+            const i = Number(line.slice(4)) - 1;
+            if (actions.page.items[i]) actions.index = i;
+            continue;
+          }
+          const result: void | "back" | Review = !inActions
+            ? await actions.start(line)
+            : actions.page.submit
+              ? await actions.key(line === "esc" ? "esc" : "enter", line)
+              : await actions.key(line === "space" ? " " : line || "enter");
+          inActions = !result;
+          if (result && result !== "back") review = result;
           continue;
         }
         if (line === "q") {
@@ -175,7 +215,10 @@ export async function runNumberedMenu(options: EditorOptions) {
               name ?? line.slice(2).trim(),
             ),
           );
-        } else if (/^z \d+$/.test(line)) {
+        } else if (/^v \d+$/.test(line)) editor.mark(visible[Number(line.slice(2)) - 1]);
+        else if (line === "V") editor.marked.clear();
+        else if (line === "f") await editor.filterDifferences();
+        else if (/^z \d+$/.test(line)) {
           const row = visible[Number(line.slice(2)) - 1];
           if (row && !row.plugin) {
             const key = row.kind + "/" + row.name;
@@ -195,7 +238,7 @@ export async function runNumberedMenu(options: EditorOptions) {
             "p [new] name · c # target / C target copy draft · z # exclude · r reload · H history · u # rollback",
           );
       } catch (err) {
-        if (err instanceof MergeConflict) {
+        if (err instanceof MergeConflict && !inActions && (line === "a" || line === "w" || !line)) {
           conflict = line === "w" ? "save" : "review";
           review = undefined;
         }
