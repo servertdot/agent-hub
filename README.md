@@ -120,7 +120,9 @@ Install, adopt and remove default to the active profile. Use `copy` to reuse a n
 
 `sync` explicitly imports real packages from managed client directories and shared skills. Use `--shared keep` to skip the latter. `sync --apply` also projects the profile, including cleanup. `watch --apply` watches those roots and applies after incoming packages are detected. It reports conflicts and waits for another change. `watch --dry-run` previews one scan and exits.
 
-If two clients share a `skills` directory, even adding a new name can affect both. For example, when `~/.pi/agent/skills` points to `~/.codex/skills`, a Codex-only plan that adds, redirects or removes a skill reports both paths and stops before writing. This also protects clients whose management is off. Check symlinks and overrides such as `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Separate the directories while preserving the skills each client needs, then repeat `diff`.
+If two clients share a `skills` directory, even adding a new name can affect both. For example, when `~/.pi/agent/skills` points to `~/.codex/skills`, a Codex-only plan that adds, redirects or removes a skill reports both paths and stops before writing. This also protects clients whose management is off. On a case-insensitive volume, `Skills` and `skills` can refer to the same directory. The check also covers links to individual skills and paths the plan would create.
+
+Check symlinks and overrides such as `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Separate the directories while preserving the skills each client needs, then repeat `diff`.
 
 Preview `sync --apply --dry-run` to see which client links will follow a moved package. A move or deletion stops if it would break a remaining link. Without `--apply`, `skill remove` removes profile membership and keeps the package if a client still uses it. To remove both, review `skill remove NAME --profile PROFILE --apply --dry-run` first.
 

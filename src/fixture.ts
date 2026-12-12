@@ -1,4 +1,16 @@
-import { mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  readlink,
+  rm,
+  rmdir,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { HARNESSES, type HarnessId, type HarnessFlags } from "./types.ts";
@@ -93,4 +105,23 @@ export async function switchFixture(
   }
   if (shared) await symlink("../../.codex/skills", join(f.root, ".pi/agent/skills"));
   else await f.put(".pi/agent/skills/demo/SKILL.md", "pi");
+}
+
+/** switchFixture created only the lowercase directory. Check the actual test
+ * volume before redirecting pi, including when the target is about to disappear. */
+export async function caseAlias(
+  f: Awaited<ReturnType<typeof fixture>>,
+  alias: "root" | "entry" | "missing root",
+) {
+  const same = existsSync(join(f.root, ".codex/Skills"));
+  const pi = join(f.root, ".pi/agent/skills");
+  await unlink(pi);
+  if (alias === "entry") {
+    await mkdir(pi);
+    await symlink("../../../.codex/skills/Demo", join(pi, "demo"));
+  } else {
+    if (alias === "missing root") await rmdir(join(f.root, ".codex/skills"));
+    await symlink("../../.codex/Skills", pi);
+  }
+  return same;
 }

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
-import { fixture, flags, switchFixture } from "../fixture.ts";
+import { caseAlias, fixture, flags, switchFixture } from "../fixture.ts";
 import { packageRoot } from "../paths.ts";
 import { HARNESSES } from "../types.ts";
 
@@ -26,6 +26,9 @@ beforeAll(async () => {
 afterAll(async () => {
   if (dir) await rm(dir, { recursive: true, force: true });
 });
+
+// Ink pads wrapped rows to the terminal width, even in the middle of a path.
+const unwrapped = (frame: string) => frame.replace(/ *\n/g, "");
 
 async function terminal(f: Awaited<ReturnType<typeof fixture>>, ...args: string[]) {
   let output = "";
@@ -256,7 +259,9 @@ test("Node PTY · History blocks a switch back to a removed profile", async () =
     await send("\x1b[B", "apply A");
     const review = await send("u", "Rollback");
     expect(review).toContain("BLOCKED");
-    expect(review).toContain("SKILL.md");
+    let details = unwrapped(review);
+    if (!details.includes("SKILL.md")) details = unwrapped(await send("G"));
+    expect(details).toContain("SKILL.md");
     await send("\r", "Blocked");
     expect(await f.tree()).toEqual(before);
   } finally {
@@ -266,15 +271,14 @@ test("Node PTY · History blocks a switch back to a removed profile", async () =
 }, 15000);
 
 for (const action of ["add", "replace"] as const) {
-  for (const shared of [true, false]) {
+  for (const roots of ["shared", "separate", "different case"] as const) {
     test(
-      "Node PTY · " +
-        action +
-        " with " +
-        (shared ? "a shared root blocks confirmation" : "separate roots allows rollback"),
+      "Node PTY · " + action + " respects skill directory scope · " + roots,
       async () => {
         const f = await fixture();
-        await switchFixture(f, action, shared, "A");
+        await switchFixture(f, action, roots !== "separate", "A");
+        const shared = roots === "different case" ? await caseAlias(f, "root") : roots === "shared";
+        if (roots === "different case" && !shared) await f.put(".codex/Skills/demo/SKILL.md", "pi");
         const before = await f.tree();
         const codex = join(f.root, ".codex/skills");
         const previous = await f.tree(codex);
@@ -284,7 +288,7 @@ for (const action of ["add", "replace"] as const) {
           const review = await send("\r", "Changes · A");
           if (shared) {
             expect(review).toContain("BLOCKED");
-            expect(review.replaceAll("\n", "")).toContain(".pi/agent/skills/demo");
+            expect(unwrapped(review)).toContain(".pi/agent/skills/demo");
             await send("\r", "Blocked");
             expect(await f.tree()).toEqual(before);
           } else {

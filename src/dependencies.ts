@@ -24,7 +24,7 @@ import { HARNESSES } from "./types.ts";
 // realpath alone cannot resolve a link to a skills directory that the plan
 // is about to create. Follow the existing prefix, including dangling aliases.
 function physicalDirectory(path: string, depth = 0): string {
-  if (existsSync(path)) return realpathSync(path);
+  if (existsSync(path)) return realpathSync.native(path);
   if (depth >= 40 || path === dirname(path)) return path;
   const parent = dirname(path);
   if (stat(path)?.isSymbolicLink())
@@ -36,8 +36,56 @@ function entry(path: string) {
   return join(physicalDirectory(dirname(path)), basename(path));
 }
 
+// For a planned entry there may be no inode to compare yet. Probe an existing
+// directory on the same volume using a different spelling, without writing.
+function ignoresCase(dir: string, device: number) {
+  for (let path = dir; path !== dirname(path); path = dirname(path)) {
+    const current = stat(path);
+    if (!current || current.dev !== device || stat(dirname(path))?.dev !== device) break;
+    const name = basename(path);
+    const alternate = name.replace(/[a-z]/i, (c) =>
+      c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+    );
+    if (name === alternate) continue;
+    const other = stat(join(dirname(path), alternate));
+    return other?.dev === device && other.ino === current.ino;
+  }
+  return false;
+}
+
+// lstat preserves the last symlink. Two independent links to one package
+// must remain independently editable. For missing paths compare the nearest
+// existing parents and inherit their filesystem's spelling rules.
+function sameEntry(a: string, b: string) {
+  for (let left = a, right = b; ; left = dirname(left), right = dirname(right)) {
+    const x = stat(left);
+    const y = stat(right);
+    if (x || y) {
+      if (!x || !y || x.dev !== y.dev || x.ino !== y.ino) return false;
+      return left === a || ignoresCase(left, x.dev);
+    }
+    if (left === dirname(left) || right === dirname(right)) return false;
+  }
+}
+
+// Folding finds candidates only. The filesystem decides whether they alias.
+function pathLookup<T>(paths: Map<string, T>) {
+  const fold = (s: string) => s.normalize("NFD").toLowerCase();
+  const candidates = new Map<string, string[]>();
+  for (const path of paths.keys()) {
+    const key = fold(path);
+    if (!candidates.has(key)) candidates.set(key, []);
+    candidates.get(key)!.push(path);
+  }
+  return (path: string) => {
+    if (paths.has(path)) return paths.get(path);
+    const alias = candidates.get(fold(path))?.find((other) => sameEntry(path, other));
+    return alias === undefined ? undefined : paths.get(alias);
+  };
+}
+
 function projectedImages(plan: ChangeSet) {
-  return new Map(plan.changes.map((c) => [entry(c.path), c.image]));
+  return pathLookup(new Map(plan.changes.map((c) => [entry(c.path), c.image])));
 }
 
 // Backups store literal link targets. A relative target is interpreted from
@@ -54,6 +102,7 @@ export function movedSource(paths: Iterable<string>) {
 }
 
 function dependencyLookup(sources: Map<string, string>) {
+  const sourceAt = pathLookup(sources);
   return (link: string) => {
     if (!sources.size) return;
     const visited = new Set<string>();
@@ -65,7 +114,7 @@ function dependencyLookup(sources: Map<string, string>) {
       const literal = resolve(dirname(path), target);
       path = entry(literal);
       for (let ancestor = path; ancestor !== dirname(ancestor); ancestor = dirname(ancestor)) {
-        const removed = sources.get(ancestor);
+        const removed = sourceAt(ancestor);
         if (removed) return removed;
       }
     }
@@ -113,10 +162,11 @@ export function linkedSkillChanges(plan: ChangeSet) {
   }
   if (!changed.size) return conflicts;
   const dependency = dependencyLookup(changed);
+  const editsAt = pathLookup(byRoot);
   const included = (path: string) => plan.edits.has(path) || plan.requiredSkills.has(path);
   for (const [root, owners] of skillRoots()) {
     if (plan.edits.has(root)) continue;
-    const shared = byRoot.get(physical(root));
+    const shared = editsAt(physical(root));
     for (const [name, source] of shared ?? []) {
       const link = join(root, name);
       if (owners.length > 1) conflicts.push({ link, source, sharedBy: owners });
@@ -175,12 +225,12 @@ function isSkillPath(path: string) {
   );
 }
 
-function readableSkill(link: string, images: Map<string, Image>, plan: ChangeSet) {
+function readableSkill(link: string, imageAt: ReturnType<typeof projectedImages>, plan: ChangeSet) {
   const seen = new Set<string>();
   let path = entry(link);
   while (!seen.has(path)) {
     seen.add(path);
-    const image = images.get(path);
+    const image = imageAt(path);
     const target = linkTarget(path, image);
     if (target) {
       if (!image) plan.watch(path);
