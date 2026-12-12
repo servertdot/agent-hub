@@ -1,31 +1,41 @@
+import { dirname, join, resolve } from "node:path";
+import { readlinkSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { listClaudePlugins, listClaudePluginSkills } from "./claude-plugins.ts";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { enabledAdapters } from "./adapters/index.ts";
+import { capabilities, clientFound, enabledAdapters, hasConfiguration } from "./adapters/index.ts";
 import { listSkillDirs } from "./adapters/fs-skills.ts";
-import { getActiveProfile, loadConfig, loadProfile } from "./config.ts";
+import { projectRoot, readJsonMcpFile } from "./adapters/json-mcp.ts";
+import { readTomlMcpServers } from "./adapters/toml-mcp.ts";
+import { getActiveProfile, loadConfig, loadMcpCatalog, loadProfileIfExists } from "./config.ts";
 import {
   attachCosts,
   COST_FORMULA,
   costSummary,
   formatTok,
   liveTokenTotal,
+  parseFrontmatter,
 } from "./cost.ts";
 import {
   agentsSkillsPath,
+  expandHome,
+  harnessPaths,
+  harnessSkillDir,
+  hubDir,
   hubLibrarySkillsDir,
+  hubMcpCatalogPath,
   hubWorkspaceMcpPath,
   hubWorkspaceSkillsDir,
 } from "./paths.ts";
 import { loadWorkspaceMcpCatalog } from "./profile-mcp.ts";
-import { HARNESSES, type HarnessId, type MatrixRow } from "./types.ts";
+import { HARNESSES, type HarnessId, type MatrixRow, type Profile, type SkillRef } from "./types.ts";
+import { entries, original, readText, stat } from "./changes.ts";
+import { checkedName, within } from "./names.ts";
 
-/** Live packages are recorded before the first migration moves their directories. */
 export async function discoverLiveSkills(ads: ReturnType<typeof enabledAdapters>, includeShared = false) {
   const shared = includeShared ? await listSkillDirs([agentsSkillsPath()], "shared") : [];
   const skills = new Map<string, { path: string; flags: Partial<Record<HarnessId, boolean>> }>();
   for (const ad of ads) {
-    for (const ref of [...await ad.listSkills(), ...shared]) {
+    for (const ref of [...(await ad.listSkills()), ...shared]) {
       const skill = skills.get(ref.name) ?? { path: ref.path, flags: {} };
       skill.flags[ad.id] = true;
       skills.set(ref.name, skill);
@@ -34,155 +44,198 @@ export async function discoverLiveSkills(ads: ReturnType<typeof enabledAdapters>
   return skills;
 }
 
-/**
- * Build matrix for a profile workspace:
- * - skill names = that profile's workspace ∪ profile YAML keys (via library)
- * - flags[h] = present in harness owned dir (live projection)
- * - mcp names = profile workspace catalog ∪ profile YAML mcp keys
- * - mcp flags = enabled state from harness MCP files (for names in universe only)
- *
- * Live harness installs that are not in the profile are ignored (sync/apply
- * absorbs them into the active profile separately).
- */
-export async function discoverMatrix(opts?: {
-  withCosts?: boolean;
-  /** Profile whose workspace defines the skill/MCP universe (default: active). */
+type DiscoverOptions = {
   profileName?: string;
-  /** Include resources installed outside the current workspace when taking a snapshot. */
+  profile?: Profile;
+  withCosts?: boolean;
   includeLive?: boolean;
-}): Promise<MatrixRow[]> {
-  const withCosts = opts?.withCosts !== false;
-  const cfg = await loadConfig();
-  const ads = enabledAdapters(cfg.harnesses);
-  const profileName =
-    opts?.profileName ?? (await getActiveProfile()) ?? undefined;
+  targets?: HarnessId[];
+  project?: string;
+};
 
-  const allSkillRoots = [
-    ...(profileName ? [hubWorkspaceSkillsDir(profileName)] : []),
-    ...(cfg.catalog.skillRoots ?? []),
-  ];
-  const universe = await listSkillDirs(allSkillRoots, "universe");
-
-  // Profile YAML may reference skills still only in library (e.g. after a bad save).
-  let profileDoc: Awaited<ReturnType<typeof loadProfile>> | undefined;
-  if (profileName) {
-    try {
-      profileDoc = await loadProfile(profileName);
-      const seen = new Set(universe.map((s) => s.name));
-      for (const name of Object.keys(profileDoc.skills)) {
-        if (seen.has(name)) continue;
-        const lib = join(hubLibrarySkillsDir(), name);
-        const ws = join(hubWorkspaceSkillsDir(profileName), name);
-        const path = existsSync(join(ws, "SKILL.md"))
-          ? ws
-          : existsSync(join(lib, "SKILL.md"))
-            ? lib
-            : undefined;
-        if (!path) continue;
-        universe.push({ name, path, source: `profile:${profileName}` });
-        seen.add(name);
-      }
-    } catch {
-      // no profile file yet
-    }
-  }
-
-  const liveSkills = await discoverLiveSkills(ads, opts?.includeLive);
-  if (opts?.includeLive) {
-    for (const [name, skill] of liveSkills) {
-      universe.push({ name, path: skill.path, source: "live" });
-    }
-  }
-
-  const skillMap = new Map<string, Partial<Record<HarnessId, boolean>>>();
-  const skillBasis = new Map<string, string>();
-  for (const s of universe) {
-    const flags: Partial<Record<HarnessId, boolean>> = {};
-    for (const ad of ads) {
-      flags[ad.id] = liveSkills.get(s.name)?.flags[ad.id] ?? false;
-    }
-    skillMap.set(s.name, flags);
-    skillBasis.set(s.name, s.path);
-  }
-
-  const mcpMap = new Map<string, Partial<Record<HarnessId, boolean>>>();
-  const mcpBasis = new Map<string, string>();
-
-  if (profileName) {
-    const local = await loadWorkspaceMcpCatalog(profileName);
-    for (const name of Object.keys(local.mcpServers)) {
-      const flags: Partial<Record<HarnessId, boolean>> = {};
-      for (const ad of ads) flags[ad.id] = false;
-      mcpMap.set(name, flags);
-      mcpBasis.set(name, hubWorkspaceMcpPath(profileName));
-    }
-    for (const name of Object.keys(profileDoc?.mcp ?? {})) {
-      if (mcpMap.has(name)) continue;
-      const flags: Partial<Record<HarnessId, boolean>> = {};
-      for (const ad of ads) flags[ad.id] = false;
-      mcpMap.set(name, flags);
-      mcpBasis.set(name, `profile:${profileName}`);
-    }
-  }
-
-  // Fill flags only for MCP names already in this profile's universe.
-  for (const ad of ads) {
-    const mcps = await ad.listMcp();
-    for (const m of mcps) {
-      if (!mcpMap.has(m.name)) {
-        if (!opts?.includeLive) continue;
-        mcpMap.set(m.name, {});
-        mcpBasis.set(m.name, m.source);
-      }
-      const flags = mcpMap.get(m.name)!;
-      flags[ad.id] = m.enabled;
-      mcpMap.set(m.name, flags);
-    }
-  }
-
-  for (const [name, flags] of mcpMap) {
-    for (const ad of ads) {
-      if (flags[ad.id] === undefined) flags[ad.id] = false;
-    }
-    mcpMap.set(name, flags);
-  }
-
-  const rows: MatrixRow[] = [];
-  for (const [name, flags] of [...skillMap.entries()].sort((a, b) =>
-    a[0].localeCompare(b[0]),
-  )) {
-    rows.push({
-      kind: "skill",
-      name,
-      flags,
-      basis: skillBasis.get(name),
-    });
-  }
-  for (const [name, flags] of [...mcpMap.entries()].sort((a, b) =>
-    a[0].localeCompare(b[0]),
-  )) {
-    rows.push({
-      kind: "mcp",
-      name,
-      flags,
-      basis: mcpBasis.get(name),
-    });
-  }
-  if (ads.some((ad) => ad.id === "claude")) {
-    const plugins = await listClaudePlugins();
-    for (const name of Object.keys(profileDoc?.plugins ?? {})) {
-      if (!plugins.has(name)) plugins.set(name, false);
-    }
-    for (const skill of await listClaudePluginSkills()) {
-      rows.push({ kind: "skill", name: skill.name, plugin: skill.plugin, flags: { claude: plugins.get(skill.plugin) === true }, basis: skill.path });
-    }
-    for (const [name, enabled] of [...plugins].sort(([a], [b]) => a.localeCompare(b))) {
-      rows.push({ kind: "plugin", name, flags: { claude: enabled }, basis: "Claude Code user plugins" });
-    }
-  }
-  return withCosts ? attachCosts(rows) : rows;
+export async function readNativeServers(id: HarnessId) {
+  const file = harnessPaths(id).mcpFiles[0]!;
+  const servers =
+    id === "codex"
+      ? readTomlMcpServers((await readText(file)) ?? "")
+      : ((await readJsonMcpFile(file)).mcpServers ?? {});
+  for (const key of Object.keys(servers)) checkedName(key, "MCP");
+  return servers;
 }
 
+export function clientNote(id: HarnessId, project?: string, enabled = true) {
+  if (id === "cursor" && project && !enabled)
+    return "CLI project flag only · IDE mismatch in 3.34.8, server can still connect. Disable it separately in Cursor Settings > Tools & MCP. Current session unverified.";
+  const capability = capabilities[id];
+  const limit =
+    capability.scope !== "user" && !project ? "no project selected, project state unknown. " : "";
+  return `unverified · ${limit}${capability.check}`;
+}
+
+export function isHubLink(path: string) {
+  return stat(path)?.isSymbolicLink() && within(hubDir(), resolve(dirname(path), readlinkSync(path)));
+}
+
+export async function snapshot(opts: DiscoverOptions = {}) {
+  const cfg = await loadConfig();
+  const active = await getActiveProfile();
+  const name = opts.profile?.name ?? opts.profileName ?? active;
+  const profile = opts.profile ?? (name ? await loadProfileIfExists(name) : undefined);
+  const project = await projectRoot(opts.project);
+  const ids = opts.targets ?? HARNESSES.filter((id) => cfg.harnesses[id]);
+  const clients = HARNESSES.map((id) => ({
+    id,
+    configured: hasConfiguration(id),
+    found: clientFound(id),
+    managed: ids.includes(id),
+  }));
+  const ads = enabledAdapters(Object.fromEntries(HARNESSES.map((id) => [id, ids.includes(id)])));
+  const live = await Promise.all(
+    ads.map(async (ad) => {
+      const skills = await ad.listSkills();
+      const dir = harnessSkillDir(ad.id);
+      const installed = new Set(skills.map((s) => s.name));
+      const dangling = (await entries(dir)).filter(
+        (n) => !n.startsWith(".") && !installed.has(n) && isHubLink(join(dir, n)),
+      );
+      return {
+        ad,
+        skills,
+        dangling,
+        mcp: await ad.listMcp(project),
+        servers: await readNativeServers(ad.id),
+      };
+    }),
+  );
+  const workspace = name ? await listSkillDirs([hubWorkspaceSkillsDir(name)], "workspace") : [];
+  const library = await listSkillDirs([hubLibrarySkillsDir()], "library");
+  const roots = (
+    await Promise.all(cfg.catalog.skillRoots.map((root) => listSkillDirs([expandHome(root)], "skillRoots")))
+  ).flat();
+  const shared = await listSkillDirs([agentsSkillsPath()], "shared");
+  const local = name ? await loadWorkspaceMcpCatalog(name) : { mcpServers: {} };
+  const global = await loadMcpCatalog();
+  const refs = new Map<string, SkillRef[]>();
+  for (const ref of [...workspace, ...library, ...roots, ...shared, ...live.flatMap((h) => h.skills)]) {
+    const group = refs.get(ref.name) ?? [];
+    group.push(ref);
+    refs.set(ref.name, group);
+  }
+  const rows: MatrixRow[] = [];
+  const skills = new Set([
+    ...refs.keys(),
+    ...live.flatMap((h) => h.dangling),
+    ...Object.keys(profile?.skills ?? {}),
+  ]);
+  for (const skill of [...skills].sort()) {
+    const sources = refs.get(skill) ?? [];
+    const source = sources[0];
+    const flags: MatrixRow["flags"] = {};
+    const sharedLive = shared.some((s) => s.name === skill);
+    for (const { ad, skills } of live) flags[ad.id] = sharedLive || skills.some((s) => s.name === skill);
+    const diagnostics: string[] = [];
+    for (const h of live) if (h.dangling.includes(skill)) diagnostics.push("broken Hub link · " + h.ad.id);
+    if (!source) diagnostics.push("missing package · install or disable");
+    const owner = source?.source.split(":")[0];
+    let metadataName: string | undefined;
+    if (source) {
+      const dir = original(source.path);
+      if (dir) {
+        const head = await readFile(join(dir, "SKILL.md"), "utf8");
+        metadataName = parseFrontmatter(head).name;
+      }
+    }
+    rows.push({
+      kind: "skill",
+      name: skill,
+      flags,
+      basis: source?.path,
+      sources,
+      metadataName,
+      owner,
+      outside: !profile?.skills[skill] && owner !== "workspace",
+      diagnostics,
+    });
+  }
+  const servers = new Set([
+    ...Object.keys(local.mcpServers),
+    ...Object.keys(global.mcpServers),
+    ...Object.keys(profile?.mcp ?? {}),
+    ...live.flatMap((h) => h.mcp.map((m) => m.name)),
+  ]);
+  for (const server of [...servers].sort()) {
+    const flags: MatrixRow["flags"] = {},
+      notes: MatrixRow["clients"] = {};
+    const sources: SkillRef[] = [];
+    if (name && Object.hasOwn(local.mcpServers, server))
+      sources.push({ name: server, path: hubWorkspaceMcpPath(name), source: "workspace" });
+    if (global.mcpServers[server])
+      sources.push({ name: server, path: hubMcpCatalogPath(), source: "catalog" });
+    for (const { ad, mcp } of live) {
+      const entry = mcp.find((m) => m.name === server);
+      flags[ad.id] = !!entry?.enabled;
+      if (entry) {
+        sources.push({ name: server, path: harnessPaths(ad.id).mcpFiles[0]!, source: ad.id });
+        notes[ad.id] = clientNote(ad.id, project, entry.enabled);
+      }
+    }
+    rows.push({
+      kind: "mcp",
+      name: server,
+      flags,
+      sources,
+      basis: sources[0]?.path,
+      owner: sources[0]?.source,
+      outside: !profile?.mcp[server] && !Object.hasOwn(local.mcpServers, server),
+      clients: notes,
+      diagnostics: sources.length ? [] : ["missing definition · install or disable"],
+    });
+  }
+  if (ids.includes("claude")) {
+    const installed = await listClaudePlugins();
+    const plugins = new Set([...installed.keys(), ...Object.keys(profile?.plugins ?? {})]);
+    for (const skill of await listClaudePluginSkills()) {
+      rows.push({
+        kind: "skill",
+        name: skill.name,
+        plugin: skill.plugin,
+        owner: skill.plugin,
+        flags: { claude: installed.get(skill.plugin) === true },
+        basis: skill.path,
+      });
+    }
+    for (const plugin of [...plugins].sort()) {
+      checkedName(plugin, "plugin");
+      rows.push({
+        kind: "plugin",
+        name: plugin,
+        flags: { claude: installed.get(plugin) === true },
+        owner: "claude",
+        basis: "Claude Code user plugins",
+        diagnostics: installed.has(plugin) ? [] : ["plugin not installed"],
+      });
+    }
+  }
+  return {
+    cfg,
+    profile,
+    active,
+    clients,
+    live,
+    shared,
+    workspace,
+    library,
+    roots,
+    local,
+    global,
+    project,
+    rows: opts.withCosts === false ? rows : await attachCosts(rows),
+  };
+}
+
+export async function discoverMatrix(opts?: DiscoverOptions) {
+  return (await snapshot(opts)).rows;
+}
 export function formatMatrix(rows: MatrixRow[]): string {
   const cols = HARNESSES;
   const header = ["kind", "name", "source", "tok", ...cols].join("\t");
@@ -193,7 +246,24 @@ export function formatMatrix(rows: MatrixRow[]): string {
       return v ? "●" : "○";
     });
     const tok = r.tokens != null ? String(r.tokens) : "-";
-    return [r.kind, r.name, r.plugin ? `plugin:${r.plugin} (inherited)` : "standalone", tok, ...cells].join("\t");
+    return [
+      r.kind,
+      r.name,
+      r.plugin
+        ? `plugin:${r.plugin} (inherited)`
+        : [
+            r.owner,
+            r.metadataName,
+            r.outside && "outside profile",
+            r.diagnostics?.join(", "),
+            r.basis,
+            ...Object.values(r.clients ?? {}),
+          ]
+            .filter(Boolean)
+            .join(" · "),
+      tok,
+      ...cells,
+    ].join("\t");
   });
   return [header, ...lines].join("\n");
 }

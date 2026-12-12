@@ -1,39 +1,53 @@
-/** Shared TUI geometry for sidebar + main matrix. */
+import stringWidth from "string-width";
 
-/** Profile sidebar width (includes trailing gutter). */
 export const SIDEBAR_WIDTH = 18;
+export const PROFILE_LIST_TOP = 2;
+export const LIST_TOP = 3;
+export const FOOTER_ROWS = 3;
 
-/** Full-width rows above the body: title. */
-export const TITLE_ROWS = 1;
-
-/** Full-width rows below the body: footer. */
-export const FOOTER_ROWS = 1;
-
-/**
- * Inside the main column, rows before the scrollable list:
- * kind tabs + column header.
- */
-export const MAIN_LIST_CHROME = 2;
-
-/** Reserved inside the list pane for optional ↑ / ↓ scroll markers. */
-export const LIST_SCROLL_CHROME = 2;
-
-/** Sidebar header row ("Profiles") sits on the same row as kind tabs. */
-export const SIDEBAR_HEADER_ROWS = 1;
-
-/** First terminal row of the body (sidebar + main). */
-export const BODY_TOP = TITLE_ROWS;
-
-/** First terminal row where profile names are listed. */
-export const PROFILE_LIST_TOP = BODY_TOP + SIDEBAR_HEADER_ROWS;
-
-export function bodyHeight(termRows: number): number {
-  return Math.max(5, termRows - TITLE_ROWS - FOOTER_ROWS);
+export function fit(text: string, width: number) {
+  let out = "",
+    used = 0;
+  for (const c of text.replace(/[\u0000-\u001f\u007f]/g, " ")) {
+    const w = c.charCodeAt(0) < 128 ? 1 : stringWidth(c);
+    if (used + w > width) break;
+    out += c;
+    used += w;
+  }
+  return out + " ".repeat(Math.max(0, width - used));
 }
 
-export function mainListPage(termRows: number): number {
-  return Math.max(
-    5,
-    bodyHeight(termRows) - MAIN_LIST_CHROME - LIST_SCROLL_CHROME,
-  );
+export function wrapLines(lines: string[], width: number) {
+  const wrapped: string[] = [];
+  for (const line of lines) {
+    let current = "",
+      used = 0;
+    for (const c of line) {
+      const w = c.charCodeAt(0) < 128 ? 1 : stringWidth(c);
+      if (used + w > width) {
+        wrapped.push(current);
+        current = "";
+        used = 0;
+      }
+      current += c;
+      used += w;
+    }
+    wrapped.push(current);
+  }
+  return wrapped;
+}
+
+export function geometry(width: number, rows: number, clients: number, sidebarFocused: boolean) {
+  const sidebar = width >= 110 || sidebarFocused ? SIDEBAR_WIDTH : 0;
+  const main = Math.max(1, width - sidebar);
+  const cell = main >= 88 ? 9 : 7;
+  const columns = Math.max(1, Math.min(clients, Math.floor((main - 18) / cell)));
+  return {
+    sidebar,
+    main,
+    cell,
+    columns,
+    name: Math.max(4, main - columns * cell - 2),
+    page: Math.max(1, rows - LIST_TOP - FOOTER_ROWS),
+  };
 }

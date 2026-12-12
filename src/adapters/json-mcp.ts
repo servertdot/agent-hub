@@ -1,18 +1,20 @@
+import { applyEdits, modify, stripComments } from "jsonc-parser";
+import { join } from "node:path";
+import { realpath, stat } from "node:fs/promises";
+import { jsonc, record } from "../mcp-input.ts";
+import { readText, writeText } from "../changes.ts";
+import { home } from "../paths.ts";
+import { checkedName } from "../names.ts";
+
 import { isDeepStrictEqual } from "node:util";
 import { McpServerSchema } from "../types.ts";
 import { isSameNameEnvRef } from "../secrets.ts";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
-import { existsSync } from "node:fs";
 import type { HarnessId, McpRef, McpServer, OpResult } from "../types.ts";
 
 /** Project a catalog MCP entry into the JSON shape a harness expects.
  * Same-name env refs (e.g. TOKEN: "$TOKEN") are omitted so harnesses inherit
  * the host variable instead of overwriting it with a literal string. */
-export function jsonConnectionFields(
-  harness: HarnessId,
-  entry: McpServer,
-): Record<string, unknown> {
+export function jsonConnectionFields(harness: HarnessId, entry: McpServer): Record<string, unknown> {
   const out: Record<string, unknown> = { ...entry };
   if (entry.env) {
     const env: Record<string, string> = {};
@@ -22,6 +24,7 @@ export function jsonConnectionFields(
     if (Object.keys(env).length) out.env = env;
     else delete out.env;
   }
+  if (harness === "claude" && entry.url && !entry.type) out.type = "http";
   if (harness === "antigravity" && entry.url) {
     out.serverUrl = entry.url;
     delete out.url;
@@ -29,196 +32,162 @@ export function jsonConnectionFields(
   return out;
 }
 
+export const stripJsonc = stripComments;
 type JsonMcpFile = {
-  mcpServers?: Record<string, unknown>;
+  mcpServers?: Record<string, Record<string, unknown>>;
   disabledServers?: string[];
-  [key: string]: unknown;
+  projects?: Record<string, { disabledMcpServers?: string[] }>;
 };
 
-/** Strip line and block comments for Cursor-style JSONC mcp.json files. */
-export function stripJsonc(raw: string): string {
-  let out = "";
-  let i = 0;
-  let inStr = false;
-  let esc = false;
-  while (i < raw.length) {
-    const c = raw[i]!;
-    const n = raw[i + 1];
-    if (inStr) {
-      out += c;
-      if (esc) esc = false;
-      else if (c === "\\") esc = true;
-      else if (c === '"') inStr = false;
-      i++;
-      continue;
-    }
-    if (c === '"') {
-      inStr = true;
-      out += c;
-      i++;
-      continue;
-    }
-    if (c === "/" && n === "/") {
-      i += 2;
-      while (i < raw.length && raw[i] !== "\n") i++;
-      continue;
-    }
-    if (c === "/" && n === "*") {
-      i += 2;
-      while (i + 1 < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
-      i += 2;
-      continue;
-    }
-    out += c;
-    i++;
-  }
-  return out;
+function stringList(value: unknown, path: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((v) => typeof v !== "string"))
+    throw new Error(`Invalid disabled list in ${path}`);
+  return value;
 }
 
 export async function readJsonMcpFile(path: string): Promise<JsonMcpFile> {
-  if (!existsSync(path)) return { mcpServers: {} };
-  const raw = await readFile(path, "utf8");
-  if (!raw.trim()) return { mcpServers: {} };
-  try {
-    return JSON.parse(stripJsonc(raw)) as JsonMcpFile;
-  } catch (e) {
-    throw new Error(`invalid JSON MCP file ${path}: ${e}`);
+  const text = await readText(path);
+  if (!text?.trim()) return {};
+  const data = jsonc(text, path);
+  if (!record(data) || (data.mcpServers !== undefined && !record(data.mcpServers)))
+    throw new Error(`Invalid MCP file ${path}`);
+  for (const [name, entry] of Object.entries(data.mcpServers ?? {})) {
+    checkedName(name, "MCP");
+    if (!record(entry)) throw new Error(`Invalid MCP "${name}" in ${path}`);
   }
+  return data as JsonMcpFile;
 }
 
-export async function listJsonMcp(
-  path: string,
-  source: string,
-): Promise<McpRef[]> {
+export async function projectRoot(project?: string) {
+  if (!project) return undefined;
+  const root = await realpath(project);
+  if (!(await stat(root)).isDirectory()) throw new Error(`Expected project directory: ${project}`);
+  return root;
+}
+
+export function cursorDisabledFile(project: string) {
+  const slug = project.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/^-/, "");
+  if (!slug) throw new Error("Choose a project directory for Cursor CLI");
+  return join(home(), ".cursor", "projects", slug, "mcp-disabled.json");
+}
+
+async function disabledList(id: HarnessId, data: JsonMcpFile, path: string, project?: string) {
+  if (id === "omp") return stringList(data.disabledServers, path);
+  if (id === "claude" && project) {
+    if (
+      (data.projects !== undefined && !record(data.projects)) ||
+      (data.projects?.[project] !== undefined && !record(data.projects[project]))
+    )
+      throw new Error(`Invalid Claude projects in ${path}`);
+    return stringList(data.projects?.[project]?.disabledMcpServers, path);
+  }
+  if (id === "cursor" && project) {
+    const file = cursorDisabledFile(project);
+    return stringList(jsonc((await readText(file)) ?? "[]", file), file);
+  }
+  return [];
+}
+
+function enabledInFile(id: HarnessId, entry: Record<string, unknown>, disabled: boolean, project?: string) {
+  if (id === "antigravity") return entry.disabled !== true;
+  if (id === "claude" || id === "cursor") return project ? !disabled : entry.enabled !== false;
+  return !disabled && entry.enabled !== false;
+}
+
+export async function listJsonMcp(path: string, source: HarnessId, project?: string): Promise<McpRef[]> {
   const data = await readJsonMcpFile(path);
-  const servers = data.mcpServers ?? {};
-  const disabled = new Set(data.disabledServers ?? []);
-  return Object.keys(servers)
-    .sort()
-    .map((name) => {
-      const entry = servers[name] as { enabled?: boolean; disabled?: boolean } | undefined;
-      const flaggedOff = source === "antigravity" ? entry?.disabled === true : entry?.enabled === false;
-      return {
-        name,
-        enabled: !disabled.has(name) && !flaggedOff,
-        source,
-      };
-    });
+  const disabled = await disabledList(source, data, path, project);
+  return Object.entries(data.mcpServers ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, entry]) => ({
+      name,
+      source,
+      enabled: enabledInFile(source, entry, disabled.includes(name), project),
+    }));
 }
 
-/**
- * Enable/disable an MCP server in a Claude/Cursor/OMP-style mcpServers JSON.
- * Prefer flipping `disabledServers` when that array exists (OMP); else set
- * `enabled: false` on the entry or remove/add from mcpServers using catalog.
- */
+export function patchJson(text: string, keys: string[], value: unknown) {
+  return applyEdits(text, modify(text, keys, value, {}));
+}
+
 export async function setJsonMcp(opts: {
   harness: HarnessId;
   path: string;
   name: string;
   enabled: boolean;
   dryRun: boolean;
-  /** Managed connection fields of the selected profile. */
   catalogEntry?: McpServer;
+  project?: string;
 }): Promise<OpResult> {
-  const { harness, path, name, enabled, dryRun, catalogEntry } = opts;
+  const { harness, path, name, enabled, dryRun, catalogEntry, project } = opts;
+  checkedName(name);
+  const base = { harness, name, kind: "mcp" as const, paths: [path] };
+  const current = (await readJsonMcpFile(path)).mcpServers?.[name];
   const action = enabled ? "enable" : "disable";
-  let detail = path;
+  if (!current && !enabled) return { ...base, action: "noop", status: "ok", detail: "already absent" };
+  if (!current && !catalogEntry)
+    return { ...base, action, status: "skipped", detail: "missing local server and catalog definition" };
+
+  const scoped = harness === "cursor" || harness === "claude";
+  if (scoped && !project && !enabled) {
+    return {
+      ...base,
+      action,
+      status: "skipped",
+      detail: "Cannot disable globally. Select --project <directory> or --exclude mcp/" + name + ".",
+    };
+  }
   const data = await readJsonMcpFile(path);
-  data.mcpServers ??= {};
+  const list = await disabledList(harness, data, path, project);
+  const next = { ...current };
+  const managed = [
+    ...Object.keys(McpServerSchema.shape),
+    ...(harness === "antigravity" ? ["serverUrl"] : []),
+  ];
+  if (catalogEntry) {
+    for (const key of managed) delete next[key];
+    Object.assign(next, jsonConnectionFields(harness, catalogEntry));
+  }
+  if (harness === "antigravity") {
+    if (!enabled || current?.disabled === true) next.disabled = !enabled;
+  } else if (harness === "pi") {
+    if (!enabled || current?.enabled === false) next.enabled = enabled;
+  } else if (enabled && current?.enabled === false) delete next.enabled;
 
-  const hasDisabledList = Array.isArray(data.disabledServers);
-  const exists = name in data.mcpServers;
+  const changed = [...new Set([...Object.keys(current ?? {}), ...Object.keys(next)])].filter(
+    (k) => !isDeepStrictEqual(current?.[k], next[k]),
+  );
+  const listChanged = (harness === "omp" || (scoped && !!project)) && list.includes(name) === enabled;
+  if (!changed.length && !listChanged)
+    return { ...base, action: "noop", status: "ok", detail: "file matches" };
 
-  if (enabled) {
-    if (!exists && !catalogEntry) {
-      return {
-        harness,
-        kind: "mcp",
-        name,
-        action,
-        status: "skipped",
-        detail: "not in file and no catalog entry",
-      };
-    }
-    const current = data.mcpServers[name] as Record<string, unknown> | undefined;
-    const next: Record<string, unknown> = { ...current };
-    if (catalogEntry) {
-      const managedKeys = [
-        ...Object.keys(McpServerSchema.shape),
-        ...(harness === "antigravity" ? ["serverUrl"] : []),
-      ];
-      for (const key of managedKeys) delete next[key];
-      Object.assign(next, jsonConnectionFields(harness, catalogEntry));
-      if (current) {
-        const changed = managedKeys.filter(
-          (key) => !isDeepStrictEqual(current[key], next[key]),
-        );
-        if (changed.length) detail = `${path} (update ${changed.join(", ")})`;
-      }
-    }
-    if (harness === "antigravity" && next.disabled === true) next.disabled = false;
-    if (next.enabled === false) next.enabled = true;
-    const listedDisabled = hasDisabledList && data.disabledServers!.includes(name);
-    if (isDeepStrictEqual(current, next) && !listedDisabled) {
-      return { harness, kind: "mcp", name, action: "noop", status: "ok", detail: "already enabled with requested settings" };
-    }
-    if (dryRun) {
-      return { harness, kind: "mcp", name, action: "would-enable", status: "planned", detail };
-    }
-    data.mcpServers[name] = next;
-    if (hasDisabledList) {
-      data.disabledServers = (data.disabledServers ?? []).filter(
-        (n) => n !== name,
-      );
-    }
-  } else {
-    // Not installed here — do not pollute disabledServers with foreign names
-    if (!exists) {
-      return {
-        harness,
-        kind: "mcp",
-        name,
-        action: "noop",
-        status: "ok",
-        detail: "already absent",
-      };
-    }
-    const entry = data.mcpServers[name] as Record<string, unknown>;
-    const alreadyOff =
-      (harness === "antigravity" ? entry.disabled === true : entry.enabled === false) ||
-      (hasDisabledList && (data.disabledServers ?? []).includes(name));
-    if (alreadyOff) {
-      return {
-        harness,
-        kind: "mcp",
-        name,
-        action: "noop",
-        status: "ok",
-        detail: "already disabled",
-      };
-    }
-    if (dryRun) {
-      return {
-        harness,
-        kind: "mcp",
-        name,
-        action: "would-disable",
-        status: "planned",
-        detail: path,
-      };
-    }
-    if (hasDisabledList) {
-      const set = new Set(data.disabledServers ?? []);
-      set.add(name);
-      data.disabledServers = [...set].sort();
-    } else if (harness === "antigravity") {
-      entry.disabled = true;
+  const raw = await readText(path);
+  let text = raw?.trim() ? raw : "{}\n";
+  if (!current) text = patchJson(text, ["mcpServers", name], next);
+  else for (const key of changed) text = patchJson(text, ["mcpServers", name, key], next[key]);
+  const filtered = enabled ? list.filter((n) => n !== name) : [...list, name];
+  if (listChanged) {
+    if (harness === "cursor") {
+      const file = cursorDisabledFile(project!);
+      base.paths.push(file);
+      if (!dryRun) await writeText(file, JSON.stringify(filtered, null, 2) + "\n");
     } else {
-      entry.enabled = false;
+      const keys =
+        harness === "claude" ? ["projects", project!, "disabledMcpServers"] : ["disabledServers"];
+      text = patchJson(text, keys, filtered);
     }
   }
-
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  return { harness, kind: "mcp", name, action, status: "ok", detail };
+  const parsed = jsonc(text, path) as JsonMcpFile;
+  if (!isDeepStrictEqual(parsed.mcpServers?.[name], next))
+    throw new Error(`Cannot safely update ${name} in ${path}`);
+  if (!dryRun && text !== raw) await writeText(path, text);
+  const fields = current && changed.length ? ` (update ${changed.join(", ")})` : "";
+  const scope = scoped && project ? ` · project ${project}` : "";
+  return {
+    ...base,
+    action: dryRun ? (enabled ? "would-enable" : "would-disable") : action,
+    status: dryRun ? "planned" : "ok",
+    detail: path + fields + scope,
+  };
 }

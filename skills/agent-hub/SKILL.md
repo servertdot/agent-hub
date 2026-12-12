@@ -5,109 +5,61 @@ description: Manage skills and MCP across Cursor, Claude Code, Codex, pi, OMP, a
 
 # agent-hub
 
-CLI: `agent-hub` / `ahub`. Hub data: `~/.agent-hub/`.
+Use `agent-hub` or `ahub`. The default Hub directory is `~/.agent-hub`. Respect `AGENT_HUB_DIR`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
 
-## Mental model
+## Start with the current state
 
-- **Profile = workspace.** `lab` / `stable` / … each own a private skill set and MCP catalog.
-- **Apply** projects that workspace onto harness dirs, then **prunes** anything on the harness that is not `true` in the profile.
-- Selecting a profile in the TUI only **loads** it for editing. Live harnesses change only after **Enter** / `agent-hub apply <name>`.
-- `state.json` `activeProfile` alone does not clear leftovers — always **apply**.
+1. Run `agent-hub status` and `agent-hub discover --project "$PWD"` in the intended project. An executable, a configuration and enabled management are independent. Antigravity is opt-in.
+2. Identify the active profile and the one the user wants to edit. Profiles store flags in `profiles/<name>.yaml`. Private skills and MCP settings live in `workspaces/<name>/skills` and `workspaces/<name>/mcp.yaml`. The library holds migrated packages. The global MCP catalog supplies defaults.
+3. Before the first cleanup, offer `agent-hub profile save original --project "$PWD"` with an unused name. It captures client flags, private skills, safe MCP differences and Claude user plugins. `migrate` moves packages. Preview it first and retain the original membership with `profile save` before the first apply.
+4. Run `agent-hub diff NAME` with the intended project, harness and external-resource options. Check moves, replacements, disables, inherited skills, missing sources and blockers, even with zero edits. Use the same options for `apply` once the scope is clear. An empty profile prunes managed projections. Editing `state.json` alone cannot switch them.
 
-Layout:
+## Choose scope explicitly
 
-```text
-~/.agent-hub/
-  library/skills/                 # orphans / migrate leftovers (not new installs)
-  workspaces/<profile>/skills/    # profile-private packages
-  workspaces/<profile>/mcp.yaml   # profile-private MCP defs
-  profiles/<profile>.yaml         # per-harness enable matrix
-  catalog/mcp.yaml                # global MCP fallback
-  state.json                      # active profile
-```
+- `--harness ID` targets one enabled client. A scoped apply leaves the shared directory and active profile unchanged. Scoped install enables only that client. Scoped remove clears its membership and retains the package.
+- Check whether another client shares the same `skills` directory through a symlink or a home directory override. Even a new skill or a link redirected to a different profile would affect that client. Preserve the existing skills and explain the conflict. Repeat `diff` once the directories are separate.
+- `--project DIR` selects Claude Code and Cursor CLI project switches. Global application leaves project-specific disable lists intact. Provide the same project for re-enabling. Approval belongs to the user. Cursor IDE 3.34.8 connected despite the CLI project disable in isolation. Tell the user when a separate IDE action is required.
+- `--external keep` keeps unmanaged packages, links and servers local. `--external import` moves real skill packages to the destination and enables new ones for selected clients. Unmanaged MCP definitions stay local. `--external strict` retains new packages disabled in the workspace, prunes extra links and disables extra servers.
+- `--shared import` moves shared skills out of `~/.agents/skills`. This affects other clients. `--shared keep` leaves them available there. Use `--exclude skill/NAME,mcp/NAME,plugin/NAME` for explicit exceptions. Exclusions leave the active profile unchanged.
+- Exit code 0 indicates success or no changes, 2 indicates a blocked plan and 1 indicates invalid input or execution failure. Surface blockers and available choices to the user. Do not silently choose strict cleanup, remove a conflicting package or grant approval.
 
-Antigravity is opt-in through the TUI harness settings. It uses `~/.gemini/config/skills` and `~/.gemini/config/mcp_config.json`.
-
-Harness live skills (hub-managed): `~/.cursor/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.pi/agent/skills`, `~/.omp/agent/skills`.  
-`~/.agents/skills` is **parked empty** so shared Agent Skills paths cannot leak across profiles.
-
-## Do / don't
-
-**Do**
-
-- Change membership with hub commands or TUI, then `apply`.
-- After `npx skills add …` or dropping a skill into a harness dir: `agent-hub sync --apply` (or `watch --apply`).
-- Prefer `agent-hub diff <profile>` before a risky apply.
-- Use `agent-hub profile save <name>` to capture live harness flags and user plugins. On first setup, run it after `migrate` and before the first `apply` to retain original skill membership.
-- A sync conflict lists the package paths. Compare the complete packages, resolve the difference, then rerun `sync --apply`.
-- Copy between profiles with `skill copy` / `mcp copy` (source kept).
-
-**Don't**
-
-- Hand-edit harness skill dirs or assume deleting a symlink elsewhere updates the profile.
-- Expect package skills (e.g. pi `npm:pi-lens`) to disappear on apply — hub does not manage package-shipped skills.
-- Treat TUI sidebar selection as apply.
-- Install the same skill **name** into two profiles — names conflict machine-wide.
-
-## Commands agents should use
+## Resource commands
 
 ```bash
-agent-hub status
-agent-hub discover
-agent-hub diff <profile>
-agent-hub apply <profile>          # activate + project + prune extras
-
-agent-hub skill install <path|name> [--profile X] [--apply]
-  # path: absolute, ~/…, or relative (cwd, then agent-hub package root)
-  # bare name: <package>/skills/<name> (e.g. agent-hub)
-agent-hub skill remove <name> [--profile X] [--apply]
-agent-hub skill adopt <name> [--apply]          # orphan library → active
-agent-hub skill copy <name…> --from A --to B [--apply]
-agent-hub skill copy --all --from A --to B [--apply]
-agent-hub skill list
-
-agent-hub sync [--apply]           # ~/.agents + harness real dirs → active
-agent-hub watch [--apply]          # same, continuous
-
-agent-hub mcp install <file> [--name N] [--apply]
-agent-hub mcp remove <name> [--apply]
-agent-hub mcp adopt <name> [--apply]
-agent-hub mcp copy <name…> --from A --to B [--apply]
+agent-hub skill install <path-or-bundled-name> [--profile NAME] [--harness ID] [--apply]
+agent-hub mcp install <file> [--name SERVER] [--profile NAME] [--harness ID] [--apply]
+agent-hub skill copy <names...> --from A --to B [--apply]
 agent-hub mcp copy --all --from A --to B [--apply]
-agent-hub mcp list
-
-agent-hub tui                      # w=save draft, Enter=apply, c/C=copy skills|MCP
+agent-hub skill adopt <library-name> [--apply]
+agent-hub mcp adopt <catalog-name> [--apply]
+agent-hub skill remove <name> [--apply]
+agent-hub mcp remove <name> [--project DIR] [--apply]
+agent-hub sync [--profile NAME] [--apply]
+agent-hub watch [--apply]
 ```
 
-New empty profile (TUI `+ new` or):
+Both resource types support `list`, named or bulk `copy`, `install`, `adopt` and `remove`. Use copy for a name owned by another workspace. Skill paths resolve from the current directory, then the package root, then bundled skills. Compare conflicting packages in full, including nested files and links. Package-shipped skills such as pi extensions remain outside Hub management.
 
-```bash
-mkdir -p ~/.agent-hub/workspaces/<name>/skills
-# profiles/<name>.yaml with skills: {} and mcp: {}
-agent-hub apply <name>             # clears hub projections on harnesses
-```
+`sync` imports real packages from managed client directories and the shared directory. `sync --apply` prepares that import and profile projection together. `watch --apply` repeats on incoming packages. Use `--dry-run` for a write-free simulation, including one scan for watch. Use `--shared keep` on sync to keep shared installations in place. Inspect `catalog.skillRoots` for extra read-only sources.
 
-## Troubleshooting
+Review link changes in `sync --apply --dry-run`. Matching links follow imported packages. A remaining dependent link can block a move or deletion even when its client is unmanaged. Check links to whole `skills` directories as well as individual packages. Profile-only skill removal keeps packages still in use. Preview `skill remove NAME --profile PROFILE --apply --dry-run` to remove a package together with its links.
 
-| Symptom | Likely cause | Fix |
-|---------|--------------|-----|
-| Empty profile but pi/Cursor still lists skills | Apply never ran, or leftovers from previous profile | `agent-hub apply <empty-profile>` |
-| Skill file on disk but missing from `available_skills` | Session started before enable, or `disable-model-invocation: true` | `/reload` or new session; check SKILL.md frontmatter |
-| `pi-lens-*` still present after empty apply | Comes from pi **packages**, not hub | Not hub-managed; remove package via pi settings if needed |
-| Install fails with name conflict | Name exists in another profile or library | `skill remove` / rename / `adopt` as appropriate |
-| New TUI profile filled with skills | Old bug (fixed): inherited live rows | Use current CLI; new profiles start empty |
+## MCP and secrets
 
-## TUI cheatsheet
+Before overwriting a snapshot, review `profile save NAME --dry-run`. Unmanaged clients retain saved flags, overrides and inheritance from the global catalog. Applying a profile restores the saved connection of an existing disabled server and leaves missing disabled servers absent.
 
-- Sidebar markers are `●` active, `✎` editing and `*` unsaved. Switching profiles retains drafts for the current session.
-- `w` saves the open profile and changed global harness settings.
-- Enter = save + apply (+ prune)
-- Skills or MCP tab: `c` copy focused / `C` copy visible → pick target profile → Enter
-- `d` / `e` = bulk off/on for current kind tab
+Install JSON, JSONC, YAML or TOML with a stdio command or supported HTTP/SSE URL. Agent Hub validates the batch and normalizes `serverUrl`, `env_vars` and `http_headers`. For a workspace server, the `byHarness` entry precedes common settings and then the global catalog. `preserveHarnessSettings: true` blocks fallback and cannot restore missing local credentials. Keep these connections local or prepare safe environment references. Avoid storing, logging or pasting secret values or private backups. Inspect `scrub-harnesses` before `--write` and preview `scrub-catalog`.
 
-## Secrets
+Files verified means the local changes were read back. Client loading, approval, project settings and session refresh are separate checks. Do not launch a client to test an MCP server unless the user requested verification. A client check can contact the server. Report unverified states explicitly.
 
-Prefer `$ENV_NAME` in MCP configs. Use `import-mcp`, `scrub-catalog`, `scrub-harnesses --write` when cleaning pasted tokens. Never commit secrets into profile or catalog YAML.
+## Editor and recovery
+
+- `tui` and `tui --menu` share the plan. `--dry-run` simulates edits, creation, copying and saving in memory. In Ink use `p` for profiles, `n` to create, `1`–`4` for tabs, `/` to search and `h` to select editing scope. Use `i` for details.
+- `w` saves the current draft and management settings. `r` reloads without discarding drafts. Keep independent edits and resolve overlapping cells explicitly. `c/C` copy one or filtered resources with draft flags. `d/e` affect filtered rows, `D/E` the full tab.
+- First Enter opens Changes, Esc goes back and the second Enter confirms. In Changes use `i/k/x` for import, keep or strict, and `s/l` for shared import or keep. Back in the matrix `z` excludes a resource for one apply. The draft flag is still saved. In the menu use `a` twice or `q` to cancel.
+- After a crash, preview recovery of completed writes and the interrupted rename. Unstarted paths are left alone. If an older rollback would remove the active profile or a linked package, resolve the listed dependencies or undo the later activation first.
+- Before undoing a profile switch, check that the previous profile and each restored link's `SKILL.md` will be available. If a separate operation removed them, review and reverse that removal before retrying the switch rollback.
+- Use `H` for History and `u` for rollback preview. In the CLI use `history`, `history ID`, `rollback ID --dry-run` and `rollback ID`. An interruption takes priority. Preserve any later external edit and inspect the blocked path before retrying. History retains 20 finished operations by default. `history --keep N` deletes older completed points.
 
 ## Claude Code plugins
 

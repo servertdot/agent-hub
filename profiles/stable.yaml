@@ -1,4 +1,8 @@
 name: stable
-description: Everyday personal skills/MCP
+description: Everyday skills, MCP and user plugins
+# Start empty. Capture your clients with profile save before clearing any projections.
+# Example membership under skills or mcp
+#   review: { codex: true, pi: true }
 skills: {}
 mcp: {}
+plugins: {}

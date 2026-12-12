@@ -1,11 +1,11 @@
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readText, writeText } from "./changes.ts";
+import { jsonc } from "./mcp-input.ts";
 import { existsSync } from "node:fs";
 import { enabledAdapters } from "./adapters/index.ts";
 import { readJsonMcpFile } from "./adapters/json-mcp.ts";
 import { findMcpBlock, listTomlMcp } from "./adapters/toml-mcp.ts";
 import { loadConfig } from "./config.ts";
-import { harnessPaths, hubBackupsDir } from "./paths.ts";
+import { harnessPaths } from "./paths.ts";
 import {
   applyReplacementsToText,
   collectReplacementsFromRawServer,
@@ -26,18 +26,6 @@ export type HarnessScrubReport = {
   backup?: string;
   detail?: string;
 };
-
-function stamp(): string {
-  return new Date().toISOString().replace(/[:.]/g, "-");
-}
-
-async function backupFile(file: string): Promise<string> {
-  const dir = join(hubBackupsDir(), "harness-mcp", stamp());
-  await mkdir(dir, { recursive: true });
-  const unique = join(dir, `${file.replace(/[\\/:]/g, "__")}.bak`);
-  await copyFile(file, unique);
-  return unique;
-}
 
 const SENSITIVE_KEY =
   /(token|secret|password|passwd|api[_-]?key|authorization|auth|credential|private[_-]?key)/i;
@@ -70,7 +58,7 @@ async function scrubJsonMcpFile(
     };
   }
 
-  const rawText = await readFile(file, "utf8");
+  const rawText = (await readText(file))!;
   const { text, applied } = applyReplacementsToText(rawText, replacements);
   if (applied === 0) {
     return {
@@ -94,15 +82,15 @@ async function scrubJsonMcpFile(
     };
   }
 
-  const backup = await backupFile(file);
-  await writeFile(file, text, "utf8");
+  if (file.endsWith(".toml")) listTomlMcp(text, harness);
+  else jsonc(text, file);
+  await writeText(file, text);
   return {
     harness,
     file,
     hits,
     wouldWrite: true,
     written: true,
-    backup,
     detail: `patched ${applied} value(s)`,
   };
 }
@@ -113,7 +101,7 @@ async function scrubTomlMcpFile(
   file: string,
   write: boolean,
 ): Promise<HarnessScrubReport> {
-  const rawText = await readFile(file, "utf8");
+  const rawText = (await readText(file))!;
   const hits: ScrubHit[] = [];
   const replacements: ScrubReplacement[] = [];
   const servers = listTomlMcp(rawText, harness);
@@ -206,15 +194,15 @@ async function scrubTomlMcpFile(
       detail: "could not patch raw TOML",
     };
   }
-  const backup = await backupFile(file);
-  await writeFile(file, text, "utf8");
+  if (file.endsWith(".toml")) listTomlMcp(text, harness);
+  else jsonc(text, file);
+  await writeText(file, text);
   return {
     harness,
     file,
     hits,
     wouldWrite: true,
     written: true,
-    backup,
     detail: `patched ${applied} value(s)`,
   };
 }
@@ -261,7 +249,7 @@ export function formatHarnessScrubReports(
       `${flag.padEnd(5)} ${r.harness.padEnd(8)} ${r.file} — ${r.detail ?? ""}`,
     );
     for (const h of r.hits) {
-      lines.push(`       ${h.path}: ${h.from} → ${h.to}`);
+      lines.push(`       ${h.path} → ${h.to}`);
     }
     if (r.backup) lines.push(`       backup: ${r.backup}`);
   }

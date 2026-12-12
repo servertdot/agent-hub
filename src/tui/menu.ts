@@ -1,315 +1,206 @@
-import * as readline from "node:readline/promises";
-import { stdin as input, stdout as output } from "node:process";
-import type { HarnessId, MatrixRow, Profile } from "../types.ts";
+import { createInterface } from "node:readline";
+import { stdin, stdout } from "node:process";
+import { clientFound, hasConfiguration } from "../adapters/index.ts";
 import { HARNESSES } from "../types.ts";
-import { loadProfile, loadProfileIfExists, saveConfig, saveProfile } from "../config.ts";
-import { formatTok, liveTokenTotal } from "../cost.ts";
+import { StalePlan } from "../changes.ts";
+import { operationDetails, findOperation, history, operationTitle, type Operation } from "../history.ts";
+import { Editor, MergeConflict, reviewRestore, type EditorOptions, type Review } from "./editor.ts";
 import {
-  buildFullProfile,
-  cellKey,
-  countByKind,
-  countEnabledHarnesses,
   cycleMainTab,
-  defaultHarnessEnabled,
   effectiveFlag,
-  harnessColumns,
-  harnessFlagsEqual,
-  isResourceTab,
+  enabledHarnessIds,
+  MAIN_TABS,
   mainTabLabel,
-  loadProfileIntoState,
-  newProfileIntoState,
+  setAllHarnesses,
   setKindFlags,
   toggleCell,
   toggleHarness,
   visibleRows,
-  type HarnessEnabled,
-  type ViewState,
 } from "./model.ts";
-import type { TuiResult } from "./types.ts";
-import { glyphs } from "./theme.ts";
 
-/**
- * Numbered non-TTY fallback: list rows, toggle by number, switch profiles,
- * toggle hub harnesses, save / apply.
- */
-export async function runNumberedMenu(opts: {
-  activeProfileName?: string;
-  rows: MatrixRow[];
-  profileName?: string;
-  profile?: Profile;
-  profileNames?: string[];
-  harnesses?: Partial<Record<HarnessId, boolean>>;
-  dryRun?: boolean;
-}): Promise<TuiResult> {
-  const {
-    activeProfileName,
-    rows,
-    profileName = "tui-session",
-    profile,
-    profileNames: initialNames = [],
-    harnesses,
-    dryRun = false,
-  } = opts;
-
-  const initialHarness = defaultHarnessEnabled(harnesses);
-  let savedHarness: HarnessEnabled = { ...initialHarness };
-  let state: ViewState = {
-    rows,
-    staged: new Map(),
-    cursor: 0,
-    harnessTab: "all",
-    mainTab: "skill",
-    query: "",
-    sort: "name",
-    profileName: profile?.name ?? profileName,
-    profile,
-    harnessEnabled: initialHarness,
-  };
-  let names = (() => {
-    const set = new Set(initialNames);
-    set.add(state.profileName);
-    return [...set].sort();
-  })();
+export async function runNumberedMenu(options: EditorOptions) {
+  const editor = new Editor(options);
+  const rl = createInterface({ input: stdin, output: stdout, terminal: !!stdin.isTTY });
+  const lines = rl[Symbol.asyncIterator]();
+  const print = (s: string) => stdout.write(s + "\n");
+  let review: Review | undefined;
+  let conflict: "save" | "review" | undefined;
+  let quitting = false;
+  let operations: Operation[] = [];
   let col = 0;
-
-  const rl = readline.createInterface({ input, output });
   try {
     for (;;) {
-      const cols = harnessColumns(state.harnessTab, state.harnessEnabled);
-      const shown = visibleRows(state);
-      const liveTok = liveTokenTotal(shown);
-      const counts = countByKind(state.rows);
-      const harnessDirty = !harnessFlagsEqual(
-        state.harnessEnabled,
-        savedHarness,
+      const s = editor.state;
+      const visible = visibleRows(s);
+      const cols = editor.columns;
+      if (col >= cols.length) col = 0;
+      const selected = cols[col];
+      const eligible = visible.filter((r) => !r.plugin && (r.kind !== "plugin" || cols.includes("claude")));
+      print(
+        `\n${editor.dryRun ? "DRY-RUN · " : ""}agent-hub · active ${editor.active ?? "(none)"} · editing ${s.profileName}${editor.dirty ? "*" : ""} · drafts ${[...(s.drafts?.keys() ?? [])].join(", ") || "-"}`,
       );
-      const dirty = state.staged.size > 0 || harnessDirty ? "*" : "";
-
-      output.write(
-        `\nagent-hub menu  active: ${activeProfileName ?? "(none)"}  editing: ${state.profileName}${dirty}  ${mainTabLabel(state.mainTab)} · ${
-          state.mainTab === "harness"
-            ? `${countEnabledHarnesses(state.harnessEnabled)}/${HARNESSES.length} harnesses`
-            : `${shown.length} shown · ~${formatTok(liveTok)} tok · ${state.staged.size} staged`
-        }${dryRun ? " · dry-run" : ""}\n`,
-      );
-      output.write(
-        `  [1:Skills (${counts.skill})] [2:MCP (${counts.mcp})] [3:Plugins (${counts.plugin})] [4:Harnesses (${countEnabledHarnesses(state.harnessEnabled)})]  sort=${state.sort}  filter=${state.query || "(none)"}  col=${cols[col] ?? "-"}\n`,
-      );
-
-      if (state.mainTab === "harness") {
-        for (let i = 0; i < HARNESSES.length; i++) {
-          const id = HARNESSES[i]!;
-          const on = state.harnessEnabled[id] !== false;
-          const g = on ? glyphs.live : glyphs.parked;
-          output.write(
-            `  ${String(i + 1).padStart(3)}  ${id.padEnd(12)} ${g} ${on ? "on" : "off"}\n`,
-          );
-        }
+      if (conflict) print("Concurrent edits · mine use draft · disk keep external cells · q back");
+      else if (quitting)
+        print("Unsaved drafts · w save current · all save and quit · discard quit · q return");
+      else if (review) {
+        print(review.lines.join("\n"));
+        print(
+          "a/Enter confirm · q cancel · i import skills · k keep local · x strict · s/l import/keep shared",
+        );
       } else {
-        const page = shown.slice(0, 40);
-        for (let i = 0; i < page.length; i++) {
-          const row = page[i]!;
-          const cells = cols
-            .map((h) => {
-              const eff = effectiveFlag(row, h, state.staged, state.profile);
-              const changed = state.staged.has(cellKey(row.kind, row.name, h));
-              const g =
-                eff === true ? glyphs.live : eff === false ? glyphs.parked : "-";
-              const mark = changed
-                ? eff
-                  ? glyphs.stagedOn
-                  : glyphs.stagedOff
-                : " ";
-              const focus = h === cols[col] ? ">" : " ";
-              return `${focus}${mark}${g}`;
-            })
-            .join("");
-          const tok = formatTok(row.tokens ?? 0).padStart(5);
-          output.write(
-            `  ${String(i + 1).padStart(3)}  ${row.name.padEnd(28).slice(0, 28)} ${tok} ${cells}${row.plugin ? `  inherited · ${row.plugin}` : ""}\n`,
+        print(
+          `1 Skills  2 MCP  3 Plugins  4 Harnesses · ${mainTabLabel(s.mainTab)} · filter /${s.query} · scope ${s.harnessTab} · column ${selected ?? "-"}`,
+        );
+        if (s.mainTab === "harness")
+          HARNESSES.forEach((id, i) =>
+            print(
+              `${i + 1}  ${id} managed=${s.harnessEnabled[id] ? "on" : "off"} client=${clientFound(id) ? "found" : "unknown"} config=${hasConfiguration(id) ? "yes" : "no"}`,
+            ),
           );
+        else {
+          print("   draft/file  " + cols.join("  ") + " · client unverified");
+          visible.forEach((r, i) => {
+            const cells = cols.map((h) => {
+              const flag = effectiveFlag(r, h, s.staged, s.profile);
+              return `${flag === undefined ? "-" : Number(flag)}/${r.flags[h] === undefined ? "-" : Number(r.flags[h])}`;
+            });
+            print(
+              `${i + 1}  ${r.name}  ${cells.join("  ")}  ${r.plugin ? "inherited · " + r.plugin : r.diagnostics?.join(", ") || r.owner || ""}`,
+            );
+          });
         }
-        if (shown.length > 40) {
-          output.write(`  … ${shown.length - 40} more (narrow with /text)\n`);
-        }
+        print(
+          `n # toggle · d/e/C ${eligible.length} filtered · D/E tab · h scope · col · /text · w save · a Changes · H History · ? help · q quit`,
+        );
       }
-
-      output.write(
-        "  n <#> toggle · e/d all · p [name] profile · w save · t/1/2/3/4 tabs · h col · s sort · /q filter · a apply · q quit\n> ",
-      );
-
-      const line = (await rl.question("")).trim();
-      if (!line || line === "q") return { action: "cancel" };
-      if (line === "a") {
-        const built = buildFullProfile(state);
-        if (!dryRun) {
-          await saveProfile(built);
-          if (harnessDirty) {
-            await saveConfig({ harnesses: state.harnessEnabled });
-            savedHarness = { ...state.harnessEnabled };
+      stdout.write("> ");
+      const input = await lines.next();
+      if (input.done) return;
+      const line = input.value.trim();
+      try {
+        if (conflict) {
+          const action = conflict;
+          conflict = undefined;
+          if (line === "mine" || line === "disk") {
+            const resolution = line === "mine" ? "draft" : "disk";
+            if (action === "review") review = await editor.review(resolution);
+            else print(await editor.save(resolution));
           }
-        }
-        return { action: "apply", profile: built, dryRun, harnesses: state.harnessEnabled };
-      }
-      if (line === "w") {
-        const built = buildFullProfile(state);
-        const path = await saveProfile(built);
-        if (harnessDirty) {
-          await saveConfig({ harnesses: state.harnessEnabled });
-          savedHarness = { ...state.harnessEnabled };
-          output.write(`saved ${path} + harnesses\n`);
-        } else {
-          output.write(`saved ${path}\n`);
-        }
-        state = {
-          ...state,
-          profile: built,
-          profileName: built.name,
-          staged: new Map(),
-        };
-        if (!names.includes(built.name)) names = [...names, built.name].sort();
-        continue;
-      }
-      if (line === "p" || line.startsWith("p ")) {
-        const arg = line === "p" ? "" : line.slice(2).trim();
-        if (!arg) {
-          for (const name of names) {
-            const labels = [name === activeProfileName && "active", name === state.profileName && "editing", state.drafts?.has(name) && "draft"].filter(Boolean);
-            output.write(`  ${name}${labels.length ? " (" + labels.join(", ") + ")" : ""}\n`);
-          }
-          output.write("use: p <name>  or  p new <name>\n");
           continue;
         }
-        if (arg.startsWith("new ")) {
-          const name = arg.slice(4).trim();
-          if (!name) {
-            output.write("usage: p new <name>\n");
+        if (quitting) {
+          quitting = false;
+          if (line === "discard") return;
+          if (line === "all") {
+            await editor.saveAll();
+            return;
+          }
+          if (line === "w") print(await editor.save());
+          continue;
+        }
+        if (review) {
+          if (["q", "esc", "cancel"].includes(line)) {
+            review = undefined;
             continue;
           }
-          if (names.includes(name)) {
-            output.write(`profile ${name} already exists\n`);
-            continue;
+          if (line === "a" || line === "") {
+            if (review.files.blockers.length) {
+              print("Resolve blockers before confirmation.");
+              continue;
+            }
+            const current = review;
+            try {
+              print((await editor.confirm(current)).join("\n"));
+              review = undefined;
+            } catch (err) {
+              if (!(err instanceof StalePlan)) throw err;
+              print(err.message);
+              review = current.restore ? reviewRestore(current.restore) : await editor.review();
+            }
+          } else if (!review.restore && ["i", "k", "x", "s", "l"].includes(line)) {
+            if (line === "s" || line === "l") editor.shared = line === "s" ? "import" : "keep";
+            else editor.external = line === "i" ? "import" : line === "x" ? "strict" : "keep";
+            review = await editor.review();
           }
-          state = newProfileIntoState(state, name);
-          if (state.profile) await saveProfile(state.profile);
-          const { mkdir } = await import("node:fs/promises");
-          const { hubWorkspaceSkillsDir } = await import("../paths.ts");
-          await mkdir(hubWorkspaceSkillsDir(name), { recursive: true });
-          if (!names.includes(name)) names = [...names, name].sort();
-          output.write(`new profile ${name} (empty)\n`);
           continue;
         }
-        try {
-          const loaded = !profile && arg === profileName
-            ? await loadProfileIfExists(arg) ?? arg
-            : await loadProfile(arg);
-          const { discoverMatrix } = await import("../discover.ts");
-          const nextRows = await discoverMatrix({ profileName: arg });
-          state = loadProfileIntoState(state, loaded, nextRows);
-          output.write(
-            `loaded ${arg} (${nextRows.filter((r) => r.kind === "skill").length} skills)\n`,
+        if (line === "q") {
+          if (!editor.dirty || editor.dryRun) return;
+          quitting = true;
+        } else if (line === "a" || !line) {
+          const r = await editor.review();
+          if (!r.files.changes.length && !r.files.blockers.length)
+            print(["Already matches", ...r.files.warnings].join("\n"));
+          else review = r;
+        } else if (line === "w") print(await editor.save());
+        else if (line === "r") await editor.reload();
+        else if (line === "H" || line === "history") {
+          operations = await history();
+          print(
+            operations.map((op, i) => `${i + 1}  ${operationTitle(op)}`).join("\n") || "(empty history)",
           );
-        } catch (err) {
-          output.write(
-            `load failed: ${err instanceof Error ? err.message : String(err)}\n`,
+          print("show # details · u # review rollback");
+        } else if (/^(show|u)( |$)/.test(line)) {
+          const [action, id] = line.split(" ");
+          const op = operations[Number(id) - 1] ?? (await findOperation(id));
+          if (action === "u") review = reviewRestore(op);
+          else print(operationDetails(op).join("\n"));
+        } else if (line === "p") print(editor.names.join(", ") + " · p <name> · p new <name>");
+        else if (line.startsWith("p new ")) await editor.create(line.slice(6).trim());
+        else if (line.startsWith("p ")) await editor.open(line.slice(2).trim());
+        else if (line === "t" || /^[1-4]$/.test(line)) {
+          s.mainTab = line === "t" ? cycleMainTab(s.mainTab) : MAIN_TABS[Number(line) - 1]!;
+          col = 0;
+        } else if (/^[dDeE]$/.test(line)) {
+          const on = line.toLowerCase() === "e";
+          editor.state =
+            s.mainTab === "harness"
+              ? setAllHarnesses(s, on)
+              : setKindFlags(s, s.mainTab, on, cols, line === line.toUpperCase());
+        } else if (line === "col") col = (col + 1) % Math.max(1, cols.length);
+        else if (line === "h") {
+          const order = ["all", ...enabledHarnessIds(s.harnessEnabled)] as const;
+          s.harnessTab = order[(order.indexOf(s.harnessTab) + 1) % order.length]!;
+          col = 0;
+        } else if (line === "s") s.sort = s.sort === "name" ? "cost" : "name";
+        else if (line.startsWith("/")) s.query = line.slice(1);
+        else if (/^[cC] /.test(line) && (s.mainTab === "skill" || s.mainTab === "mcp")) {
+          const [, number, name] = line.match(/^c (\d+) (.+)$/) ?? [];
+          const row = visible[Number(number) - 1];
+          const copy = line.startsWith("C ") ? eligible : row && !row.plugin ? [row] : [];
+          print(
+            await editor.copy(
+              s.mainTab,
+              copy.map((r) => r.name),
+              name ?? line.slice(2).trim(),
+            ),
           );
-        }
-        continue;
-      }
-      if (line === "t" || line === "1" || line === "2" || line === "3" || line === "4") {
-        const next =
-          line === "1"
-            ? "skill"
-            : line === "2"
-              ? "mcp"
-              : line === "3"
-                ? "plugin"
-                : line === "4" ? "harness" : cycleMainTab(state.mainTab);
-        state = { ...state, mainTab: next, cursor: 0 };
-        col = 0;
-        continue;
-      }
-      if (line === "E" || line === "e" || line === "D" || line === "d") {
-        const enabled = line === "E" || line === "e";
-        if (state.mainTab === "harness") {
-          state = {
-            ...state,
-            harnessEnabled: enabled
-              ? defaultHarnessEnabled()
-              : defaultHarnessEnabled({
-                  cursor: true,
-                  claude: false,
-                  codex: false,
-                  pi: false,
-                  omp: false,
-                  antigravity: false,
-                }),
-          };
-          output.write(
-            enabled
-              ? "Harnesses: all on\n"
-              : "Harnesses: only cursor left on\n",
-          );
-        } else if (isResourceTab(state.mainTab)) {
-          state = setKindFlags(state, state.mainTab, enabled, cols);
-          output.write(
-            `${mainTabLabel(state.mainTab)}: all ${enabled ? "on" : "off"}\n`,
-          );
-        }
-        continue;
-      }
-      if (line === "h" && isResourceTab(state.mainTab)) {
-        col = cols.length ? (col + 1) % cols.length : 0;
-        continue;
-      }
-      if (line === "s" && isResourceTab(state.mainTab)) {
-        state = {
-          ...state,
-          sort: state.sort === "name" ? "cost" : "name",
-          cursor: 0,
-        };
-        continue;
-      }
-      if (line.startsWith("/") && isResourceTab(state.mainTab)) {
-        state = { ...state, query: line.slice(1), cursor: 0 };
-        continue;
-      }
-      const m = line.match(/^n\s+(\d+)$/i) || line.match(/^(\d+)$/);
-      if (m) {
-        const idx = Number(m[1]) - 1;
-        if (state.mainTab === "harness") {
-          const id = HARNESSES[idx];
-          if (!id) {
-            output.write("out of range\n");
-            continue;
+        } else if (/^z \d+$/.test(line)) {
+          const row = visible[Number(line.slice(2)) - 1];
+          if (row && !row.plugin) {
+            const key = row.kind + "/" + row.name;
+            if (!editor.excluded.delete(key)) editor.excluded.add(key);
           }
-          const result = toggleHarness(state, id);
-          if (result.error) {
-            output.write(`${result.error}\n`);
-            continue;
-          }
-          state = result.state;
-          continue;
+        } else if (/^(n )?\d+$/.test(line)) {
+          const i = Number(line.replace(/^n /, "")) - 1;
+          if (s.mainTab === "harness") {
+            const id = HARNESSES[i];
+            if (!id) continue;
+            const result = toggleHarness(s, id);
+            editor.state = result.state;
+            if (result.error) print(result.error);
+          } else if (visible[i] && selected) editor.state = toggleCell(s, visible[i]!, selected);
+        } else
+          print(
+            "p [new] name · c # target / C target copy draft · z # exclude · r reload · H history · u # rollback",
+          );
+      } catch (err) {
+        if (err instanceof MergeConflict) {
+          conflict = line === "w" ? "save" : "review";
+          review = undefined;
         }
-        const page = shown.slice(0, 40);
-        const row = page[idx];
-        if (!row) {
-          output.write("out of range\n");
-          continue;
-        }
-        if (row.plugin) {
-          output.write(`inherited from ${row.plugin}; manage it in Plugins\n`);
-          continue;
-        }
-        const harness = cols[col];
-        if (!harness) {
-          output.write("no enabled harness columns\n");
-          continue;
-        }
-        state = toggleCell(state, row, harness);
-        continue;
+        print(err instanceof Error ? err.message : "Action failed");
       }
-      output.write("unknown command\n");
     }
   } finally {
     rl.close();

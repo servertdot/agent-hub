@@ -1,21 +1,19 @@
-import { readFile, mkdir, writeFile, realpath } from "node:fs/promises";
-import { join, dirname, resolve, relative, isAbsolute, basename } from "node:path";
-import { home } from "./paths.ts";
+import { realpath } from "node:fs/promises";
+import { join, resolve, relative, isAbsolute, basename } from "node:path";
+import { readText, writeText } from "./changes.ts";
+import { claudeDir as configDir } from "./paths.ts";
 import { existsSync } from "node:fs";
 import { listSkillDirs } from "./adapters/fs-skills.ts";
 import type { OpResult } from "./types.ts";
 
-function configDir(): string {
-  return process.env.CLAUDE_CONFIG_DIR || join(home(), ".claude");
-}
 async function readObject(path: string): Promise<Record<string, unknown>> {
   try {
-    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    const value: unknown = JSON.parse(await readText(path) ?? "{}");
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a JSON object");
     return value as Record<string, unknown>;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw new Error(`Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`Cannot read ${path}`);
   }
 }
 function object(value: unknown, label: string): Record<string, unknown> {
@@ -98,8 +96,7 @@ export async function applyClaudePlugins(desired: Record<string, Partial<Record<
   }
   if (changed && !dryRun) {
     settings.enabledPlugins = enabled;
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+    await writeText(path, JSON.stringify(settings, null, 2) + "\n");
   }
   return results;
 }

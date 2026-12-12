@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkedName } from "./names.ts";
 import type { HarnessId } from "./types.ts";
 
 export function home(): string {
@@ -60,7 +61,7 @@ export function resolveSkillInstallPath(input: string): string {
 /** Hub state directory (config, profiles, catalog). */
 export function hubDir(): string {
   return process.env.AGENT_HUB_DIR
-    ? expandHome(process.env.AGENT_HUB_DIR)
+    ? resolve(expandHome(process.env.AGENT_HUB_DIR))
     : join(home(), ".agent-hub");
 }
 
@@ -94,7 +95,7 @@ export function hubWorkspacesDir(): string {
 }
 
 export function hubWorkspaceDir(profile: string): string {
-  return join(hubWorkspacesDir(), profile);
+  return join(hubWorkspacesDir(), checkedName(profile, "profile"));
 }
 
 /** Skills belonging to a profile workspace (profile-private packages). */
@@ -119,9 +120,9 @@ export function harnessSkillDir(id: HarnessId): string {
     case "cursor":
       return join(h, ".cursor", "skills");
     case "claude":
-      return join(h, ".claude", "skills");
+      return join(claudeDir(), "skills");
     case "codex":
-      return join(h, ".codex", "skills");
+      return join(codexDir(), "skills");
     case "pi":
       return join(h, ".pi", "agent", "skills");
     case "antigravity":
@@ -147,12 +148,12 @@ export function harnessPaths(id: HarnessId): {
     case "claude":
       return {
         skills: [harnessSkillDir("claude"), hubLibrarySkillsDir()],
-        mcpFiles: [join(h, ".claude.json")],
+        mcpFiles: [claudeMcpPath()],
       };
     case "codex":
       return {
         skills: [harnessSkillDir("codex"), hubLibrarySkillsDir()],
-        mcpFiles: [join(h, ".codex", "config.toml")],
+        mcpFiles: [join(codexDir(), "config.toml")],
       };
     case "pi":
       return {
@@ -170,4 +171,20 @@ export function harnessPaths(id: HarnessId): {
         mcpFiles: [join(h, ".omp", "agent", "mcp.json")],
       };
   }
+}
+
+export function claudeDir(): string {
+  return resolve(process.env.CLAUDE_CONFIG_DIR || join(home(), ".claude"));
+}
+
+export function codexDir(): string {
+  return resolve(process.env.CODEX_HOME || join(home(), ".codex"));
+}
+
+function claudeMcpPath(): string {
+  const legacy = join(home(), ".claude.json");
+  const custom = join(claudeDir(), ".claude.json");
+  if (!process.env.CLAUDE_CONFIG_DIR) return legacy;
+  if (claudeDir() === join(home(), ".claude") && !existsSync(custom) && existsSync(legacy)) return legacy;
+  return custom;
 }

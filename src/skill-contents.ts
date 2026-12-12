@@ -1,3 +1,4 @@
+import { currentChanges, original, stagePackage } from "./changes.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
@@ -54,9 +55,13 @@ export async function isDuplicateSkill(
   keep: string,
   candidate: string,
 ): Promise<boolean> {
+  const first = original(keep)!;
+  const second = original(candidate)!;
+  currentChanges()?.watch(first);
+  currentChanges()?.watch(second);
   const [left, right] = await Promise.all([
-    realpath(keep),
-    realpath(candidate),
+    realpath(first),
+    realpath(second),
   ]);
   return left !== right && sameEntry(left, right);
 }
@@ -66,6 +71,7 @@ export async function copySkillPackage(
   source: string,
   dest: string,
 ): Promise<void> {
+  if (stagePackage(source, dest)) return;
   const parent = dirname(dest);
   await mkdir(parent, { recursive: true });
   const temp = await mkdtemp(join(parent, ".copy-"));
@@ -85,6 +91,8 @@ export async function replaceSkillSymlink(
   dest: string,
   source: string,
 ): Promise<void> {
+  const plan = currentChanges();
+  if (plan) return plan.stage(dest, { type: "link", target: source });
   const temp = join(dirname(dest), `.agent-hub-${randomUUID()}`);
   await symlink(source, temp);
   try {

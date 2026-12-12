@@ -11,7 +11,7 @@ const ARG_SECRET_FLAG =
   /^--?(?:figma-api-key|api-key|api_key|token|access-token|auth-token|secret)=(.*)$/i;
 
 export function isEnvRef(value: string): boolean {
-  return /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(value.trim());
+  return /^\$(?:[A-Za-z_]\w*|\{(?:env:)?[A-Za-z_]\w*\})$/.test(value.trim());
 }
 
 /** True when an env entry only points back to the same-named process variable

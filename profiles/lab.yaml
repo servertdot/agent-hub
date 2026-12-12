@@ -1,4 +1,8 @@
 name: lab
-description: Experimental — enable selected skills/MCP per harness as you explore
+description: Experimental workspace for selected clients
+# Enable Antigravity management in Harnesses before selecting it here.
+# Example membership under mcp for a server defined in workspaces/lab/mcp.yaml
+#   demo: { antigravity: true }
 skills: {}
 mcp: {}
+plugins: {}

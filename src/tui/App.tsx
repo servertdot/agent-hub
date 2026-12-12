@@ -1,1057 +1,686 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Box, Text, useApp, useInput, useStdout } from "ink";
-import type { HarnessId, MatrixRow, Profile } from "../types.ts";
-import { HARNESSES } from "../types.ts";
-import { loadProfile, loadProfileIfExists, saveConfig, saveProfile } from "../config.ts";
-import { discoverMatrix } from "../discover.ts";
-import { formatTok, liveTokenTotal } from "../cost.ts";
-import { copyMcpBetweenProfiles } from "../profile-mcp.ts";
-import { copySkillsBetweenProfiles } from "../workspace.ts";
-import { glyphs, roles } from "./theme.ts";
-import type { TuiResult } from "./types.ts";
+import React, { useEffect, useReducer, useRef, useState } from "react";
+import { Box, Text, render, useApp, useInput, useStdout } from "./ink.ts";
+import { HARNESSES, type HarnessId, type MatrixRow } from "../types.ts";
+import { hasConfiguration, clientFound } from "../adapters/index.ts";
+import { operationDetails, history, pending, type Operation } from "../history.ts";
+import { StalePlan } from "../changes.ts";
+import { Editor, MergeConflict, help, reviewRestore, type EditorOptions, type Review } from "./editor.ts";
 import {
-  buildFullProfile,
   cellKey,
   countByKind,
   countEnabledHarnesses,
   cycleMainTab,
-  defaultHarnessEnabled,
   effectiveFlag,
-  harnessColumns,
+  enabledHarnessIds,
   harnessFlagsEqual,
-  isResourceTab,
   MAIN_TABS,
   mainTabLabel,
-  loadProfileIntoState,
-  newProfileIntoState,
   setAllHarnesses,
   setKindFlags,
   toggleCell,
   toggleHarness,
   visibleRows,
-  type HarnessEnabled,
   type MainTab,
-  type ViewState,
 } from "./model.ts";
-import { scrollToKeepCursor, windowSlice } from "./viewport.ts";
+import { fit, geometry, LIST_TOP, PROFILE_LIST_TOP, wrapLines } from "./layout.ts";
+import { scrollToKeepCursor } from "./viewport.ts";
 import {
-  hitHarnessRow,
   hitKindBulk,
   hitMainTab,
-  hitSidebar,
-  kindBulkOffChrome,
-  kindBulkOnChrome,
   kindSectionHits,
   mainTabChrome,
+  kindBulkOffChrome,
+  kindBulkOnChrome,
 } from "./mouse.ts";
 import { useMouse } from "./useMouse.ts";
-import {
-  BODY_TOP,
-  MAIN_LIST_CHROME,
-  PROFILE_LIST_TOP,
-  SIDEBAR_WIDTH,
-  bodyHeight,
-  mainListPage,
-} from "./layout.ts";
+import { roles } from "./theme.ts";
 
-export type { TuiResult };
+type Mode =
+  | "matrix"
+  | "search"
+  | "new"
+  | "copy"
+  | "changes"
+  | "history"
+  | "details"
+  | "report"
+  | "quit"
+  | "conflict"
+  | "help"
+  | "error"
+  | "resource";
 
-const NAME_WIDTH = 28;
-const LIST_TOP = BODY_TOP + MAIN_LIST_CHROME;
+export async function runInk(options: EditorOptions) {
+  await render(<App {...options} />, { exitOnCtrlC: false }).waitUntilExit();
+}
 
-type Mode = "main" | "search" | "newName" | "copyTarget";
-type FocusPane = "sidebar" | "main";
-
-type Props = {
-  activeProfileName?: string;
-  rows: MatrixRow[];
-  profileName?: string;
-  profile?: Profile;
-  profileNames?: string[];
-  /** Hub harness flags from config.yaml */
-  harnesses?: Partial<Record<HarnessId, boolean>>;
-  dryRun?: boolean;
-  onDone: (result: TuiResult) => void;
-};
-
-export function App({
-  activeProfileName,
-  rows,
-  profileName = "tui-session",
-  profile,
-  profileNames: initialNames = [],
-  harnesses,
-  dryRun = false,
-  onDone,
-}: Props) {
+export function App(options: EditorOptions) {
   const { exit } = useApp();
   const { stdout } = useStdout();
-  const initialHarness = defaultHarnessEnabled(harnesses);
-  const [termRows, setTermRows] = useState(stdout?.rows ?? 24);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [savedHarness, setSavedHarness] =
-    useState<HarnessEnabled>(initialHarness);
-  const [state, setState] = useState<ViewState>({
-    rows,
-    staged: new Map(),
-    cursor: 0,
-    harnessTab: "all",
-    mainTab: "skill",
-    query: "",
-    sort: "name",
-    profileName: profile?.name ?? profileName,
-    profile,
-    harnessEnabled: initialHarness,
-  });
-  const [mode, setMode] = useState<Mode>("main");
-  const [focus, setFocus] = useState<FocusPane>("main");
-  const [names, setNames] = useState(() => {
-    const set = new Set(initialNames);
-    set.add(profile?.name ?? profileName);
-    return [...set].sort();
-  });
-  const [sideCursor, setSideCursor] = useState(() => {
-    const list = [...new Set(initialNames)].sort();
-    const current = profile?.name ?? profileName;
-    if (!list.includes(current)) list.push(current);
-    list.sort();
-    return Math.max(0, list.indexOf(current));
-  });
+  const [editor] = useState(() => new Editor(options));
+  const [, refresh] = useReducer((n) => n + 1, 0);
+  const [mode, setMode] = useState<Mode>("matrix");
+  const [sidebar, setSidebar] = useState(false);
+  const [sideCursor, setSide] = useState(Math.max(0, editor.names.indexOf(editor.state.profileName)));
   const [newName, setNewName] = useState("");
-  const [flash, setFlash] = useState<string | null>(null);
+  const [copy, setCopy] = useState<{ kind: "skill" | "mcp"; names: string[] }>();
   const [col, setCol] = useState(0);
-  const [busy, setBusy] = useState(false);
-  /** Skill/MCP names waiting for a target profile (copy mode). */
-  const [copyNames, setCopyNames] = useState<string[] | null>(null);
-  const [copyKind, setCopyKind] = useState<"skill" | "mcp">("skill");
+  const [flash, setFlash] = useState("");
+  const [review, setReview] = useState<Review>();
+  const [operations, setOperations] = useState<Operation[]>([]);
+  const [opIndex, setOpIndex] = useState(0);
+  const [report, setReport] = useState<string[]>([]);
+  const [scroll, setScroll] = useState(0);
+  const [conflict, setConflict] = useState<"save" | "review">("save");
+  const busy = useRef(false);
+  const top = useRef(0);
+  const s = editor.state;
+  const width = stdout.columns || 80;
+  const height = stdout.rows || 24;
+  const visible = visibleRows(s);
+  const cols = editor.columns;
+  const layout = geometry(width, height, cols.length, sidebar);
+  const { page, cell, main, name: nameWidth } = layout;
+  const colIndex = Math.min(col, Math.max(cols.length - 1, 0));
+  const offset = Math.max(0, colIndex - layout.columns + 1);
+  const shownCols = cols.slice(offset, offset + layout.columns);
+  const harness = cols[colIndex];
+  const harnessTab = s.mainTab === "harness";
+  const count = harnessTab ? HARNESSES.length : visible.length;
+  const cursor = Math.max(0, Math.min(count - 1, s.cursor));
+  const selected = visible[cursor];
+  const eligible = visible.filter(
+    (row) => !row.plugin && (row.kind !== "plugin" || cols.includes("claude")),
+  );
+  const start = scrollToKeepCursor(cursor, top.current, page, count);
+  const sideStart = scrollToKeepCursor(sideCursor, 0, page + 1, editor.names.length + 1);
+  const counts = { ...countByKind(s.rows), harness: countEnabledHarnesses(s.harnessEnabled) };
+  const hits = kindSectionHits(counts, layout.sidebar);
+  const wideTabs = hits.tabs.at(-1)!.endCol <= width;
+  const tabs = MAIN_TABS.map((tab, i) =>
+    wideTabs
+      ? mainTabChrome(tab, i, counts[tab])
+      : main >= 50
+        ? ` ${i + 1} ${mainTabLabel(tab)} `
+        : ` ${i + 1}:${mainTabLabel(tab).slice(0, 3)} `,
+  );
+  let tabX = layout.sidebar;
+  const tabHits = tabs.map((label, i) => {
+    const startCol = tabX;
+    tabX += label.length;
+    return { tab: MAIN_TABS[i]!, startCol, endCol: tabX };
+  });
+  const onMatrix = ["matrix", "search", "new", "copy"].includes(mode);
+  const operation = operations[opIndex];
+  const title = `${editor.dryRun ? "DRY-RUN  " : ""}agent-hub  ● ${editor.active ?? "(none)"}  ✎ ${s.profileName}${s.staged.size ? "*" : ""}  ${s.staged.size} staged${harnessFlagsEqual(editor.savedHarness, s.harnessEnabled) ? "" : "  settings*"}${s.drafts?.size ? "  drafts " + [...s.drafts.keys()].join(", ") : ""}`;
+  const lines =
+    mode === "changes"
+      ? (review?.lines ?? [])
+      : mode === "help"
+        ? help
+        : mode === "details" && operation
+          ? operationDetails(operation)
+          : report;
+  const panel = wrapLines(lines, width - 1);
+  const panelPage = Math.max(1, height - 4);
+  const panelStart =
+    mode === "history"
+      ? scrollToKeepCursor(opIndex, 0, panelPage, operations.length)
+      : Math.min(scroll, Math.max(0, panel.length - panelPage));
 
   useEffect(() => {
-    const onResize = () => setTermRows(stdout?.rows ?? 24);
-    stdout?.on?.("resize", onResize);
+    stdout.on("resize", refresh);
     return () => {
-      stdout?.off?.("resize", onResize);
+      stdout.off("resize", refresh);
     };
   }, [stdout]);
-
   useEffect(() => {
-    if (!flash) return;
-    const t = setTimeout(() => setFlash(null), 2200);
-    return () => clearTimeout(t);
-  }, [flash]);
-
-  const shown = useMemo(() => visibleRows(state), [state]);
-  const cols = harnessColumns(state.harnessTab, state.harnessEnabled);
-  const stagedCount = state.staged.size;
-  const harnessDirty = !harnessFlagsEqual(state.harnessEnabled, savedHarness);
-  const page = mainListPage(termRows);
-  const bodyH = bodyHeight(termRows);
-
+    top.current = start;
+  }, [start]);
   useEffect(() => {
-    setScrollTop((top) =>
-      scrollToKeepCursor(state.cursor, top, page, shown.length),
-    );
-  }, [
-    state.cursor,
-    page,
-    shown.length,
-    state.harnessTab,
-    state.mainTab,
-    state.query,
-    state.sort,
-  ]);
-
-  const { slice, start, end } = windowSlice(shown, scrollTop, page);
-
-  const liveTok = useMemo(() => {
-    const harness =
-      state.harnessTab === "all" ? undefined : state.harnessTab;
-    return liveTokenTotal(shown, harness);
-  }, [shown, state.harnessTab]);
-
-  const moveCursor = (next: number, max: number) => {
-    const clamped = Math.max(0, Math.min(max, next));
-    setState((s) => ({ ...s, cursor: clamped }));
-  };
-
-  const counts = useMemo(() => countByKind(state.rows), [state.rows]);
-  const sectionCounts = useMemo(
-    () => ({
-      ...counts,
-      harness: countEnabledHarnesses(state.harnessEnabled),
-    }),
-    [counts, state.harnessEnabled],
-  );
-  const sectionHits = useMemo(
-    () => kindSectionHits(sectionCounts, SIDEBAR_WIDTH),
-    [sectionCounts],
-  );
-
-  const applyKindFlags = (kind: "skill" | "mcp" | "plugin", enabled: boolean) => {
-    const harnessesCols = harnessColumns(state.harnessTab, state.harnessEnabled);
-    const scope =
-      state.harnessTab === "all" ? "enabled harnesses" : state.harnessTab;
-    setState((s) => {
-      const next = setKindFlags(s, kind, enabled, harnessesCols);
-      return kind === s.mainTab ? next : { ...next, mainTab: kind, cursor: 0 };
+    void history().then((ops) => {
+      const i = ops.findIndex(pending);
+      if (i >= 0) {
+        setOperations(ops);
+        setOpIndex(i);
+        setMode("history");
+        setFlash("Interrupted operation · u review recovery");
+      }
     });
-    setFlash(
-      `${mainTabLabel(kind)}: all ${enabled ? "on" : "off"} (${scope})`,
-    );
-  };
+  }, []);
 
-  const beginCopy = (kind: "skill" | "mcp", itemNames: string[]) => {
-    const list = itemNames.filter(Boolean);
-    if (!list.length) {
-      setFlash("nothing to copy");
-      return;
-    }
-    if (names.length < 2) {
-      setFlash("need another profile to copy into");
-      return;
-    }
-    setCopyKind(kind);
-    setCopyNames(list);
-    setMode("copyTarget");
-    setFocus("sidebar");
-    const sideIdx = names.findIndex((n) => n !== state.profileName);
-    setSideCursor(sideIdx >= 0 ? sideIdx : 0);
-    const label = kind === "mcp" ? "mcp" : "skills";
-    setFlash(
-      list.length === 1
-        ? `copy ${list[0]} → pick profile (Enter) · Esc cancel`
-        : `copy ${list.length} ${label} → pick profile (Enter) · Esc cancel`,
-    );
-  };
-
-  const cancelCopy = () => {
-    setCopyNames(null);
-    setCopyKind("skill");
-    setMode("main");
-    setFocus("main");
-    setFlash("copy cancelled");
-  };
-
-  const finishCopyTo = async (toProfile: string) => {
-    if (!copyNames?.length) return;
-    if (toProfile === state.profileName) {
-      setFlash("pick a different profile");
-      return;
-    }
-    setBusy(true);
-    try {
-      const result =
-        copyKind === "mcp"
-          ? await copyMcpBetweenProfiles({
-              fromProfile: state.profileName,
-              toProfile,
-              names: copyNames,
-            })
-          : await copySkillsBetweenProfiles({
-              fromProfile: state.profileName,
-              toProfile,
-              names: copyNames,
-            });
-      const { copied, skipped } = result;
-      setFlash(
-        `copied ${copied.length} → ${toProfile}` +
-          (skipped.length ? ` · skipped ${skipped.length}` : "") +
-          " · apply that profile to project",
-      );
-      setCopyNames(null);
-      setCopyKind("skill");
-      setMode("main");
-      setFocus("main");
-    } catch (err) {
-      setFlash(
-        `copy failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const applyHarnessToggle = (id: HarnessId) => {
-    let error: string | undefined;
-    let label = "";
-    setState((s) => {
-      const result = toggleHarness(s, id);
-      error = result.error;
-      if (error) return s;
-      label = `${id}: ${result.state.harnessEnabled[id] ? "on" : "off"}`;
-      return result.state;
-    });
-    setFlash(error ?? label);
-  };
-
-  const selectProfile = async (name: string) => {
-    if (busy) return;
-    if (name === state.profileName) {
-      setFocus("main");
-      return;
-    }
-    setBusy(true);
-    try {
-      const loaded = !profile && name === profileName
-        ? await loadProfileIfExists(name) ?? name
-        : await loadProfile(name);
-      const nextRows = await discoverMatrix({ profileName: name });
-      setState((s) => loadProfileIntoState(s, loaded, nextRows));
-      setSideCursor(Math.max(0, names.indexOf(name)));
-      setFlash(
-        state.drafts?.has(name) ? `restored draft for ${name}` : `editing ${name}`,
-      );
-      setFocus("main");
-      setMode("main");
-    } catch (err) {
-      setFlash(
-        `load failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const persistAll = async (): Promise<Profile> => {
-    const built = buildFullProfile(state);
-    await saveProfile(built);
-    if (!harnessFlagsEqual(state.harnessEnabled, savedHarness)) {
-      await saveConfig({ harnesses: state.harnessEnabled });
-      setSavedHarness({ ...state.harnessEnabled });
-    }
-    setState((s) => ({
-      ...s,
-      profile: built,
-      profileName: built.name,
-      staged: new Map(),
-    }));
-    setNames((prev) =>
-      prev.includes(built.name) ? prev : [...prev, built.name].sort(),
-    );
-    return built;
-  };
-
-  const startNewProfile = () => {
-    setNewName("");
-    setMode("newName");
-    setFocus("sidebar");
-  };
-
-  const switchTab = (tab: MainTab) => {
-    setState((s) => ({ ...s, mainTab: tab, cursor: 0 }));
-    setCol(0);
-    setFocus("main");
-  };
-
-  useMouse((click) => {
-    if (mode === "newName" || mode === "search" || busy) return;
-
-    const side = hitSidebar(click.column, click.row, names, {
-      width: SIDEBAR_WIDTH,
-      listTop: PROFILE_LIST_TOP,
-    });
-    if (side) {
-      setFocus("sidebar");
-      if (side.type === "new") {
-        if (mode === "copyTarget") {
-          setFlash("pick an existing profile");
-          return;
+  function back() {
+    setMode("matrix");
+    setSidebar(false);
+    setScroll(0);
+    setFlash("");
+  }
+  function run(fn: () => Promise<void>, intent: "save" | "review" = "save") {
+    if (busy.current) return;
+    busy.current = true;
+    setFlash("");
+    refresh();
+    void fn()
+      .catch((err) => {
+        setScroll(0);
+        setConflict(intent);
+        if (err instanceof MergeConflict) {
+          setReport(err.conflicts);
+          setMode("conflict");
+        } else {
+          setReport([err instanceof Error ? err.message : "Action failed"]);
+          setMode("error");
         }
-        startNewProfile();
-        return;
-      }
-      setSideCursor(side.index);
-      if (mode === "copyTarget") {
-        void finishCopyTo(side.name);
-        return;
-      }
-      void selectProfile(side.name);
-      return;
-    }
-
-    if (mode === "copyTarget") {
-      // Stay in copy mode until Esc / profile pick.
-      setFocus("sidebar");
-      return;
-    }
-
-    if (click.column < SIDEBAR_WIDTH) {
-      setFocus("sidebar");
-      return;
-    }
-
-    setFocus("main");
-    const bulk = hitKindBulk(
-      click.column,
-      click.row,
-      sectionHits.bulk,
-      BODY_TOP,
-    );
-    if (bulk) {
-      applyKindFlags(bulk.kind, bulk.enabled);
-      return;
-    }
-    const tab = hitMainTab(
-      click.column,
-      click.row,
-      sectionHits.tabs,
-      BODY_TOP,
-    );
-    if (tab && tab !== state.mainTab) {
-      switchTab(tab);
-      return;
-    }
-
-    if (state.mainTab === "harness") {
-      const idx = hitHarnessRow(click.column, click.row, {
-        sidebarWidth: SIDEBAR_WIDTH,
-        listTop: LIST_TOP,
-        count: HARNESSES.length,
+      })
+      .finally(() => {
+        busy.current = false;
+        refresh();
       });
-      if (idx !== null) {
-        setState((s) => ({ ...s, cursor: idx }));
-        applyHarnessToggle(HARNESSES[idx]!);
-      }
+  }
+  function showReview(next: Review) {
+    setScroll(0);
+    setReview(next);
+    setMode("changes");
+  }
+  function prepare(resolution?: "draft" | "disk") {
+    run(async () => {
+      const next = await editor.review(resolution);
+      if (!next.files.changes.length && !next.files.blockers.length) {
+        back();
+        if (next.files.warnings.length) {
+          setReport(["Already matches · files only", ...next.files.warnings]);
+          setMode("report");
+        } else setFlash("Already matches · files only. Client state unverified.");
+      } else showReview(next);
+    }, "review");
+  }
+  function save(resolution?: "draft" | "disk") {
+    run(async () => {
+      const message = await editor.save(resolution);
+      back();
+      setFlash(message);
+    });
+  }
+  function confirm() {
+    if (!review) return;
+    if (review.files.blockers.length) {
+      setFlash(
+        review.restore
+          ? "Blocked · resolve the listed dependencies, then reopen History"
+          : "Blocked · resolve below or Esc to edit, z to exclude a resource",
+      );
+      return;
     }
+    run(async () => {
+      try {
+        setReport(await editor.confirm(review));
+        setScroll(0);
+        setMode("report");
+      } catch (err) {
+        if (!(err instanceof StalePlan)) throw err;
+        showReview(review.restore ? reviewRestore(review.restore) : await editor.review());
+        setFlash("Files changed · review the new plan before confirming");
+      }
+    }, "review");
+  }
+  function openHistory() {
+    run(async () => {
+      setOperations(await history());
+      setOpIndex(0);
+      setScroll(0);
+      setMode("history");
+    });
+  }
+  function tab(next: MainTab) {
+    s.mainTab = next;
+    s.cursor = 0;
+    setCol(0);
+    setSidebar(false);
+    refresh();
+  }
+  function bulk(on: boolean, whole = false, kind = s.mainTab) {
+    if (kind === "harness") editor.state = setAllHarnesses(s, on);
+    else editor.state = setKindFlags({ ...s, mainTab: kind }, kind, on, cols, whole);
+    setFlash(`${whole ? "Whole tab" : "Filtered rows"} · ${on ? "on" : "off"} · ${s.harnessTab}`);
+    refresh();
+  }
+  function toggle(i: number, id?: HarnessId) {
+    s.cursor = i;
+    if (harnessTab && HARNESSES[i]) {
+      const result = toggleHarness(s, HARNESSES[i]!);
+      editor.state = result.state;
+      editor.state.harnessTab = "all";
+      if (result.error) setFlash(result.error);
+    } else if (visible[i] && id) {
+      const row = visible[i]!;
+      if (row.plugin) setFlash("Inherited · edit " + row.plugin + " in Plugins");
+      else editor.state = toggleCell(s, row, id);
+    }
+    refresh();
+  }
+  function choose(i: number) {
+    setSide(i);
+    const name = editor.names[i];
+    if (!name) {
+      if (mode !== "copy") {
+        setNewName("");
+        setMode("new");
+      }
+      return;
+    }
+    run(async () => {
+      if (mode === "copy" && copy) {
+        const msg = await editor.copy(copy.kind, copy.names, name);
+        back();
+        setFlash(msg);
+      } else {
+        await editor.open(name);
+        back();
+      }
+    });
+  }
+  function beginCopy(many: boolean) {
+    if (s.mainTab !== "skill" && s.mainTab !== "mcp") return;
+    const names = (many ? eligible : selected && !selected.plugin ? [selected] : []).map((r) => r.name);
+    if (!names.length || editor.names.length < 2) {
+      setFlash(
+        selected?.plugin
+          ? "Inherited skill · manage its plugin"
+          : "Select standalone resources and another profile",
+      );
+      return;
+    }
+    setCopy({ kind: s.mainTab, names });
+    setSide(editor.names.findIndex((n) => n !== s.profileName));
+    setSidebar(true);
+    setMode("copy");
+  }
+
+  useMouse(({ column, row }) => {
+    if (busy.current || (mode !== "matrix" && mode !== "copy")) return;
+    if (column < layout.sidebar) {
+      const i = row - PROFILE_LIST_TOP + sideStart;
+      if (row >= PROFILE_LIST_TOP && row < LIST_TOP + page && i <= editor.names.length) choose(i);
+      return;
+    }
+    if (mode === "copy") return;
+    const hit = hitMainTab(column, row, wideTabs ? hits.tabs : tabHits);
+    if (hit) return tab(hit);
+    const button = wideTabs && hitKindBulk(column, row, hits.bulk);
+    if (button) return bulk(button.enabled, false, button.kind);
+    const i = row - LIST_TOP + start;
+    if (row < LIST_TOP || row >= LIST_TOP + page || i >= count) return;
+    setSidebar(false);
+    const j = Math.floor((column - layout.sidebar - nameWidth - 2) / cell);
+    if (j >= 0 && shownCols[j]) setCol(j + offset);
+    toggle(i, shownCols[j]);
   });
 
   useInput((input, key) => {
-    if (busy) return;
-
-    if (mode === "search") {
-      if (key.escape || key.return) {
-        setMode("main");
-        return;
-      }
-      if (key.backspace || key.delete) {
-        setState((s) => ({ ...s, query: s.query.slice(0, -1), cursor: 0 }));
-        return;
-      }
-      if (input && !key.ctrl) {
-        setState((s) => ({ ...s, query: s.query + input, cursor: 0 }));
-      }
-      return;
-    }
-
-    if (mode === "copyTarget") {
-      if (key.escape) {
-        cancelCopy();
-        return;
-      }
-      if (focus !== "sidebar") setFocus("sidebar");
-      const maxIdx = Math.max(0, names.length - 1);
-      if (key.upArrow || input === "k") {
-        setSideCursor((c) => Math.max(0, c - 1));
-        return;
-      }
-      if (key.downArrow || input === "j") {
-        setSideCursor((c) => Math.min(maxIdx, c + 1));
-        return;
-      }
-      if (key.return || key.rightArrow) {
-        const name = names[sideCursor];
-        if (name) void finishCopyTo(name);
-        return;
-      }
-      if (key.ctrl && input === "c") {
-        onDone({ action: "cancel" });
-        exit();
-      }
-      return;
-    }
-
-    if (mode === "newName") {
-      if (key.escape) {
-        setMode("main");
-        setNewName("");
-        return;
-      }
+    if (busy.current || input.startsWith("[<")) return;
+    setFlash("");
+    const up = key.upArrow || input === "k";
+    const down = key.downArrow || input === "j";
+    const quit = () => {
+      if (editor.dirty && !editor.dryRun) {
+        setMode("quit");
+        setScroll(0);
+      } else exit();
+    };
+    if (key.ctrl && input === "c") return quit();
+    if (mode === "search" || mode === "new") {
+      if (key.escape) return back();
       if (key.return) {
-        const name = newName.trim();
-        if (!name) return;
-        if (names.includes(name)) {
-          setFlash(`profile ${name} already exists`);
+        if (mode === "search") {
+          back();
           return;
         }
-        void (async () => {
-          setBusy(true);
-          try {
-            const blank = newProfileIntoState(state, name).profile!;
-            await saveProfile(blank);
-            const { mkdir } = await import("node:fs/promises");
-            const { hubWorkspaceSkillsDir } = await import("../paths.ts");
-            await mkdir(hubWorkspaceSkillsDir(name), { recursive: true });
-            setState((s) => newProfileIntoState(s, name));
-            setNames((prev) => {
-              const next = prev.includes(name) ? prev : [...prev, name].sort();
-              setSideCursor(next.indexOf(name));
-              return next;
-            });
-            setFlash(`new profile ${name} (empty)`);
-            setNewName("");
-            setMode("main");
-            setFocus("main");
-          } catch (err) {
-            setFlash(
-              `new profile failed: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          } finally {
-            setBusy(false);
-          }
-        })();
+        run(async () => {
+          await editor.create(newName);
+          setSide(editor.names.indexOf(newName));
+          back();
+          setFlash(editor.dryRun ? "New profile simulated" : "Created " + newName);
+        });
         return;
       }
-      if (key.backspace || key.delete) {
-        setNewName((n) => n.slice(0, -1));
-        return;
-      }
-      if (input && !key.ctrl && /^[a-zA-Z0-9._-]$/.test(input)) {
-        setNewName((n) => n + input);
+      const old = mode === "new" ? newName : s.query;
+      const next = key.backspace || key.delete ? old.slice(0, -1) : old + (key.ctrl ? "" : input);
+      if (mode === "new") setNewName(next);
+      else {
+        s.query = next;
+        s.cursor = 0;
+        refresh();
       }
       return;
     }
-
-    if (input === "[" || (input === "p" && focus === "main")) {
-      setFocus("sidebar");
-      setSideCursor((c) => {
-        const idx = names.indexOf(state.profileName);
-        return idx >= 0 ? idx : c;
+    if (!onMatrix) {
+      if (key.escape || input === "q") {
+        if (mode === "details") {
+          setMode("history");
+          setScroll(0);
+        } else back();
+        return;
+      }
+      if (mode === "quit") {
+        if (input === "d") exit();
+        if (input === "w") save();
+        if (input === "a")
+          run(async () => {
+            await editor.saveAll();
+            exit();
+          });
+        return;
+      }
+      if (mode === "conflict" && (input === "m" || input === "l")) {
+        const resolution = input === "m" ? "draft" : "disk";
+        return conflict === "review" ? prepare(resolution) : save(resolution);
+      }
+      if (mode === "history") {
+        if (up || down) setOpIndex(Math.max(0, Math.min(operations.length - 1, opIndex + (up ? -1 : 1))));
+        if (key.return && operation) setMode("details");
+      }
+      if (input === "u" && ["history", "details", "report"].includes(mode)) {
+        const op = mode === "report" ? editor.lastOperation : operation;
+        if (op) run(async () => showReview(reviewRestore(op)));
+        return;
+      }
+      if (mode === "changes") {
+        if (key.return) return confirm();
+        if (!review?.restore && ["i", "k", "x", "s", "l"].includes(input)) {
+          if (input === "s" || input === "l") editor.shared = input === "s" ? "import" : "keep";
+          else editor.external = input === "i" ? "import" : input === "x" ? "strict" : "keep";
+          prepare();
+          return;
+        }
+      }
+      if (input === "H") return openHistory();
+      if (key.return && mode === "report") return back();
+      if (key.pageDown || down)
+        setScroll(Math.min(Math.max(0, panel.length - panelPage), scroll + (down ? 1 : panelPage)));
+      if (key.pageUp || up) setScroll(Math.max(0, scroll - (up ? 1 : panelPage)));
+      if (input === "G") setScroll(Math.max(0, panel.length - panelPage));
+      if (input === "g") setScroll(0);
+      return;
+    }
+    if (input === "n" && mode !== "copy") {
+      setSidebar(true);
+      setNewName("");
+      setMode("new");
+      return;
+    }
+    if (input === "w" && mode !== "copy") return save();
+    if (sidebar) {
+      if (key.escape || input === "]") return back();
+      if (up || down)
+        setSide(
+          Math.max(0, Math.min(editor.names.length - Number(mode === "copy"), sideCursor + (up ? -1 : 1))),
+        );
+      if (key.return || key.rightArrow) choose(sideCursor);
+      return;
+    }
+    if (key.escape || input === "q") return quit();
+    if (input === "?") {
+      setMode("help");
+      return;
+    }
+    if (input === "H") return openHistory();
+    if (input === "r")
+      return run(async () => {
+        await editor.reload();
+        setFlash("Refreshed · drafts retained");
       });
+    if (input === "p" || input === "[" || (key.leftArrow && (!colIndex || harnessTab))) {
+      setSidebar(true);
+      setSide(Math.max(0, editor.names.indexOf(s.profileName)));
       return;
     }
-    if (input === "]") {
-      setFocus("main");
+    if (input === "c" || input === "C") return beginCopy(input === "C");
+    if (key.return) return prepare();
+    if (input === "z" && selected && !selected.plugin) {
+      const k = selected.kind + "/" + selected.name;
+      if (!editor.excluded.delete(k)) editor.excluded.add(k);
+      refresh();
       return;
     }
-
-    if (focus === "sidebar") {
-      if (key.escape) {
-        setFocus("main");
-        return;
-      }
-      if (input === "n") {
-        startNewProfile();
-        return;
-      }
-      const maxIdx = names.length;
-      if (key.upArrow || input === "k") {
-        setSideCursor((c) => Math.max(0, c - 1));
-        return;
-      }
-      if (key.downArrow || input === "j") {
-        setSideCursor((c) => Math.min(maxIdx, c + 1));
-        return;
-      }
-      if (key.return || key.rightArrow) {
-        if (sideCursor >= names.length) {
-          startNewProfile();
-          return;
-        }
-        const name = names[sideCursor];
-        if (name) void selectProfile(name);
-        return;
-      }
-      if (input === "w") {
-        void (async () => {
-          setBusy(true);
-          try {
-            const built = await persistAll();
-            setFlash(
-              harnessDirty
-                ? `saved ${built.name} + harnesses`
-                : `saved ${built.name}`,
-            );
-          } catch (err) {
-            setFlash(
-              `save failed: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          } finally {
-            setBusy(false);
-          }
-        })();
-        return;
-      }
-      if (key.ctrl && input === "c") {
-        onDone({ action: "cancel" });
-        exit();
-      }
+    if (input === "i" && selected) {
+      setReport([
+        selected.name,
+        selected.metadataName ?? "",
+        ...(selected.diagnostics ?? []),
+        ...(selected.sources?.map((ref) => ref.source + " · " + ref.path) ?? [selected.basis ?? ""]),
+        ...Object.entries(selected.clients ?? {}).map(([id, note]) => id + " · " + note),
+        `Estimate ~${selected.tokens ?? "?"} tokens · ${selected.costBasis ?? "unknown"}`,
+      ]);
+      setMode("resource");
       return;
     }
-
-    // main pane
-    if (key.escape || (key.ctrl && input === "c")) {
-      onDone({ action: "cancel" });
-      exit();
-      return;
-    }
-
-    if (key.return) {
-      void (async () => {
-        setBusy(true);
-        try {
-          const built = dryRun
-            ? buildFullProfile(state)
-            : await persistAll();
-          onDone({ action: "apply", profile: built, dryRun, harnesses: state.harnessEnabled });
-          exit();
-        } catch (err) {
-          setFlash(
-            `save failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          setBusy(false);
-        }
-      })();
-      return;
-    }
-
-    if (input === "w") {
-      void (async () => {
-        setBusy(true);
-        try {
-          const built = await persistAll();
-          setFlash(
-            harnessDirty
-              ? `saved ${built.name} + harnesses`
-              : `saved ${built.name}`,
-          );
-        } catch (err) {
-          setFlash(
-            `save failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        } finally {
-          setBusy(false);
-        }
-      })();
-      return;
-    }
-
-    // c = copy focused skill/MCP; C = copy all visible (current filter)
-    if (input === "c" && (state.mainTab === "skill" || state.mainTab === "mcp")) {
-      const row = shown[state.cursor];
-      if (row?.plugin) setFlash(`inherited from ${row.plugin}; manage it in Plugins`);
-      else if (row) beginCopy(state.mainTab, [row.name]);
-      else setFlash("nothing to copy");
-      return;
-    }
-    if (input === "C" && (state.mainTab === "skill" || state.mainTab === "mcp")) {
-      beginCopy(
-        state.mainTab,
-        shown.filter((r) => !r.plugin).map((r) => r.name),
-      );
-      return;
-    }
-
-    if (input === "/" && isResourceTab(state.mainTab)) {
+    if (input === "/" && !harnessTab) {
+      s.cursor = 0;
+      s.query = "";
       setMode("search");
       return;
     }
-
-    if (key.tab || input === " ") {
-      if (state.mainTab === "harness") {
-        const id = HARNESSES[state.cursor];
-        if (id) applyHarnessToggle(id);
-        return;
-      }
-      const row = shown[state.cursor];
-      if (!row) return;
-      if (row.plugin) {
-        setFlash(`inherited from ${row.plugin}; manage it in Plugins`);
-        return;
-      }
-      const harness = cols[col] ?? cols[0];
-      if (!harness) return;
-      setState((s) => toggleCell(s, row, harness));
+    if (key.tab || input === " ") return toggle(cursor, harness);
+    if (key.leftArrow || key.rightArrow) {
+      setCol((colIndex + cols.length + (key.leftArrow ? -1 : 1)) % Math.max(1, cols.length));
       return;
     }
-
-    if (key.leftArrow) {
-      if (state.mainTab === "harness" || col === 0) {
-        setFocus("sidebar");
-        return;
-      }
-      setCol((c) => c - 1);
-      return;
-    }
-    if (key.rightArrow) {
-      if (state.mainTab === "harness") return;
-      if (cols.length === 0) return;
-      setCol((c) => (c + 1) % cols.length);
-      return;
-    }
-
-    const maxCursor =
-      state.mainTab === "harness" ? HARNESSES.length - 1 : shown.length - 1;
-
-    if (key.pageUp) {
-      moveCursor(state.cursor - page, maxCursor);
-      return;
-    }
-    if (key.pageDown) {
-      moveCursor(state.cursor + page, maxCursor);
-      return;
-    }
-    if (key.upArrow || input === "k") {
-      moveCursor(state.cursor - 1, maxCursor);
-      return;
-    }
-    if (key.downArrow || input === "j") {
-      moveCursor(state.cursor + 1, maxCursor);
-      return;
-    }
-    if (key.ctrl && input === "u") {
-      moveCursor(state.cursor - Math.max(1, Math.floor(page / 2)), maxCursor);
-      return;
-    }
-    if (key.ctrl && input === "d") {
-      moveCursor(state.cursor + Math.max(1, Math.floor(page / 2)), maxCursor);
-      return;
-    }
-
-    if (
-      input === "t" ||
-      input === "1" ||
-      input === "2" ||
-      input === "3" ||
-      input === "4"
-    ) {
-      const next: MainTab =
-        input === "1"
-          ? "skill"
-          : input === "2"
-            ? "mcp"
-            : input === "3"
-              ? "plugin"
-              : input === "4" ? "harness" : cycleMainTab(state.mainTab);
-      switchTab(next);
-      return;
-    }
-
-    if (input === "E" || input === "e") {
-      if (state.mainTab === "harness") {
-        setState((s) => setAllHarnesses(s, true));
-        setFlash("Harnesses: all on");
-        return;
-      }
-      if (isResourceTab(state.mainTab)) {
-        applyKindFlags(state.mainTab, true);
-      }
-      return;
-    }
-    if (input === "D" || input === "d") {
-      if (state.mainTab === "harness") {
-        setState((s) => setAllHarnesses(s, false));
-        setFlash("Harnesses: only cursor left on");
-        return;
-      }
-      if (isResourceTab(state.mainTab)) {
-        applyKindFlags(state.mainTab, false);
-      }
-      return;
-    }
-
-    if (input === "h" && isResourceTab(state.mainTab)) {
-      const enabled = enabledOrder(state.harnessEnabled);
-      const order: Array<"all" | HarnessId> = ["all", ...enabled];
-      setState((s) => {
-        const i = order.indexOf(s.harnessTab);
-        const next = order[(i < 0 ? 0 : i + 1) % order.length]!;
-        return { ...s, harnessTab: next, cursor: 0 };
-      });
+    if (input === "t" || /^[1-4]$/.test(input))
+      return tab(input === "t" ? cycleMainTab(s.mainTab) : MAIN_TABS[Number(input) - 1]!);
+    if (/^[dDeE]$/.test(input) && !key.ctrl)
+      return bulk(input.toLowerCase() === "e", input === input.toUpperCase());
+    if (input === "h" && !harnessTab) {
+      const order = ["all", ...enabledHarnessIds(s.harnessEnabled)] as const;
+      s.harnessTab = order[(order.indexOf(s.harnessTab) + 1) % order.length]!;
+      s.cursor = 0;
       setCol(0);
-      return;
+    } else if (input === "s") {
+      s.sort = s.sort === "name" ? "cost" : "name";
+      s.cursor = 0;
+    } else if (key.home || input === "g") s.cursor = 0;
+    else if (key.end || input === "G") s.cursor = Math.max(0, count - 1);
+    else {
+      const delta = up
+        ? -1
+        : down
+          ? 1
+          : key.pageUp
+            ? -page
+            : key.pageDown
+              ? page
+              : key.ctrl && input === "u"
+                ? -Math.floor(page / 2)
+                : key.ctrl && input === "d"
+                  ? Math.floor(page / 2)
+                  : 0;
+      s.cursor = Math.max(0, Math.min(count - 1, cursor + delta));
     }
-
-    if (input === "s" && isResourceTab(state.mainTab)) {
-      setState((s) => ({
-        ...s,
-        sort: s.sort === "name" ? "cost" : "name",
-        cursor: 0,
-      }));
-      return;
-    }
-
-    if (key.home || input === "g") {
-      moveCursor(0, maxCursor);
-      return;
-    }
-    if (key.end || input === "G") {
-      moveCursor(maxCursor, maxCursor);
-      return;
-    }
+    refresh();
   });
 
-  const title = `agent-hub  ● active: ${activeProfileName ?? "(none)"}  ✎ editing: ${state.profileName}${stagedCount ? "*" : ""}  ${
-    mode === "copyTarget" && copyNames
-      ? `COPY ${copyNames.length} → pick profile`
-      : state.mainTab === "harness"
-        ? `${countEnabledHarnesses(state.harnessEnabled)}/${HARNESSES.length} harnesses`
-        : `${shown.length} ${mainTabLabel(state.mainTab).toLowerCase()} · ~${formatTok(liveTok)} tok · ${stagedCount} staged`
-  }${harnessDirty ? " · harness*" : ""}${dryRun ? " · dry-run" : ""}`;
-
-  const rangeLabel =
-    state.mainTab === "harness"
-      ? `${state.cursor + 1}/${HARNESSES.length}`
-      : shown.length === 0
-        ? "0/0"
-        : `${state.cursor + 1}/${shown.length}  ${start + 1}-${end}`;
-
-  const sideItems: Array<{ key: string; label: string; kind: "profile" | "new" }> =
-    [
-      ...names.map((name) => ({
-        key: name,
-        label: name,
-        kind: "profile" as const,
-      })),
-      { key: "__new__", label: "+ new", kind: "new" as const },
-    ];
-
-  return (
-    <Box flexDirection="column" height={termRows}>
-      <Text bold color={roles.title} wrap="truncate-end">
-        {title}
-      </Text>
-
-      <Box flexDirection="row" height={bodyH}>
-        <Box flexDirection="column" width={SIDEBAR_WIDTH - 1} height={bodyH}>
-          <Text
-            bold
-            color={
-              mode === "copyTarget"
-                ? roles.pending
-                : focus === "sidebar"
-                  ? roles.pending
-                  : roles.muted
-            }
-          >
-            {mode === "copyTarget" ? "Copy to…" : "Profiles"}
-          </Text>
-          {mode === "newName" ? (
-            <Text color={roles.pending}>
-              {`>${newName.slice(0, SIDEBAR_WIDTH - 4)}█`}
-            </Text>
-          ) : null}
-          {sideItems.map((item, i) => {
-            if (mode === "newName" && item.kind === "new") return null;
-            const selected = i === sideCursor;
-            const editing =
-              item.kind === "profile" && item.label === state.profileName;
-            const active = item.kind === "profile" && item.label === activeProfileName;
-            const draft = editing ? stagedCount > 0 : state.drafts?.has(item.label);
-            const marks = item.kind === "profile" ? `${active ? "●" : " "}${editing ? "✎" : " "}${draft ? "*" : " "}` : "   ";
-            const text = `${marks} ${item.label}`.slice(0, SIDEBAR_WIDTH - 4);
-            return (
-              <Text
-                key={item.key}
-                color={
-                  selected && focus === "sidebar"
-                    ? roles.cursor
-                    : editing
-                      ? roles.title
-                      : roles.muted
-                }
-                inverse={selected && focus === "sidebar"}
-                bold={editing}
-              >
-                {selected && focus === "sidebar" ? `${glyphs.pointer} ` : "  "}
-                {text}
-              </Text>
-            );
-          })}
-        </Box>
-        <Box width={1} height={bodyH} flexDirection="column">
-          {Array.from({ length: bodyH }, (_, i) => (
+  if (!onMatrix) {
+    const hints: Record<string, string> = {
+      history: "↑↓ select  Enter details  u review rollback  Esc back",
+      details: "u review rollback  ↑↓ scroll  Esc History",
+      changes: review?.restore
+        ? "Enter restore  ↑↓ scroll  Esc cancel"
+        : "Enter confirm  i import  k keep  x strict  s/l shared import/keep  Esc back",
+      report: "Enter matrix  H History  u review rollback  ↑↓ scroll",
+      conflict: "m use draft  l keep disk changes  Esc back",
+      quit: "w save current  a save all and exit  d discard  Esc return",
+    };
+    const label =
+      mode === "changes"
+        ? review?.restore
+          ? "Rollback"
+          : "Changes"
+        : mode === "quit"
+          ? "Unsaved drafts"
+          : mode === "conflict"
+            ? "Concurrent changes"
+            : mode[0]!.toUpperCase() + mode.slice(1);
+    const banner =
+      mode === "changes" && review?.files.blockers.length
+        ? ` · BLOCKED (${review.files.blockers.length})`
+        : "";
+    const body =
+      mode === "history"
+        ? operations
+            .slice(panelStart, panelStart + panelPage)
+            .map(
+              (op, i) =>
+                `${panelStart + i === opIndex ? "› " : "  "}${op.date.slice(0, 19)}  ${op.status}  ${op.label} · ${op.bytes} B`,
+            )
+        : mode === "quit"
+          ? [s.profileName, ...(s.drafts?.keys() ?? [])]
+          : panel.slice(panelStart, panelStart + panelPage);
+    return (
+      <Box flexDirection="column" width={width} height={height}>
+        <Text bold wrap="truncate-end">
+          {title}
+        </Text>
+        <Text color={banner ? "yellow" : "cyan"} bold wrap="truncate-end">
+          {label}
+          {banner} {panelStart + 1}/{mode === "history" ? operations.length : panel.length}
+        </Text>
+        <Box height={panelPage} flexDirection="column">
+          {(body.length ? body : ["No operations yet"]).map((line, i) => (
             <Text
               key={i}
-              color={focus === "sidebar" ? roles.pending : roles.muted}
+              inverse={mode === "history" && opIndex === panelStart + i}
+              color={line.startsWith("!") ? "yellow" : undefined}
+              wrap="truncate-end"
             >
-              │
+              {fit(line, width)}
             </Text>
           ))}
         </Box>
-
-        <Box flexDirection="column" flexGrow={1} height={bodyH}>
-          {/* flexShrink=0: long Skills lists must not crush the tab strip */}
-          <Box flexShrink={0}>
-            {MAIN_TABS.map((tab, i) => {
-              const active = state.mainTab === tab;
-              const count =
-                tab === "harness"
-                  ? sectionCounts.harness
-                  : sectionCounts[tab];
-              const label = mainTabChrome(tab, i, count);
+        <Text wrap="truncate-end" color="yellow">
+          {busy.current ? "Checking…" : flash || " "}
+        </Text>
+        <Text wrap="truncate-end">{hints[mode] ?? "↑↓ scroll  Esc back"}</Text>
+      </Box>
+    );
+  }
+  const detail =
+    selected && harness
+      ? rowDetail(selected, harness, editor)
+      : "Tab / Space toggle management · w save · Enter preview";
+  const instructions =
+    mode === "copy"
+      ? `Copy ${copy?.names.length} from draft → ${editor.names[sideCursor]} · Enter confirm · Esc back`
+      : mode === "new"
+        ? `New profile · ${newName}█`
+        : mode === "search"
+          ? `Search /${s.query}█`
+          : "Enter Changes  w save  H History  p profiles  / find  i details  ? help  q quit";
+  const range = `${count ? cursor + 1 : 0}/${count}`;
+  return (
+    <Box width={width} height={height} flexDirection="column">
+      <Text bold color={roles.title} wrap="truncate-end">
+        {title}
+      </Text>
+      <Box height={page + 2}>
+        {layout.sidebar > 0 && (
+          <Box width={layout.sidebar} flexDirection="column">
+            <Text color="cyan" bold>
+              {mode === "copy" ? "Copy draft to" : "Profiles"}
+            </Text>
+            {[...editor.names, "+ new"].slice(sideStart, sideStart + page + 1).map((name, i) => {
+              const editing = s.profileName === name;
+              const dirty = editing ? s.staged.size : s.drafts?.has(name);
               return (
-                <React.Fragment key={tab}>
-                  <Text
-                    color={active ? roles.title : roles.muted}
-                    inverse={active}
-                    bold={active}
-                  >
-                    {label}
-                  </Text>
-                  {isResourceTab(tab) ? (
-                    <>
-                      <Text color={roles.live}>{kindBulkOnChrome()}</Text>
-                      <Text color={roles.parked}>{kindBulkOffChrome()}</Text>
-                    </>
-                  ) : null}
-                </React.Fragment>
+                <Text key={i} wrap="truncate-end" inverse={sidebar && i + sideStart === sideCursor}>
+                  {fit(
+                    `${editor.active === name ? "●" : " "}${editing ? "✎" : " "}${dirty ? "*" : " "} ${name}`,
+                    layout.sidebar - 1,
+                  )}
+                </Text>
               );
             })}
           </Box>
-
-          {state.mainTab === "harness" ? (
-            <>
-              <Box flexShrink={0}>
-                <Text color={roles.muted}>
-                  {"  "}
-                  {"harness".padEnd(NAME_WIDTH)}
-                  {"status".padStart(8)}
-                  {"  "}
-                  {rangeLabel}
+        )}
+        <Box width={main} flexDirection="column">
+          <Text wrap="truncate-end">
+            {tabs.map((label, i) => (
+              <React.Fragment key={i}>
+                <Text inverse={s.mainTab === MAIN_TABS[i]} bold>
+                  {label}
                 </Text>
-              </Box>
-              {HARNESSES.map((id, i) => {
-                const on = state.harnessEnabled[id] !== false;
-                const selected = i === state.cursor && focus === "main";
-                const changed =
-                  (savedHarness[id] !== false) !== on;
+                {wideTabs && i < 3 ? kindBulkOnChrome() + kindBulkOffChrome() : ""}
+              </React.Fragment>
+            ))}
+          </Text>
+          <Text color="gray" wrap="truncate-end">
+            {harnessTab
+              ? "  Client         Management   Executable   Configuration"
+              : fit("  Resource  " + range, nameWidth + 2) +
+                shownCols.map((id) => fit(id.slice(0, cell - 1), cell)).join("")}
+          </Text>
+          {harnessTab
+            ? HARNESSES.slice(start, start + page).map((id, i) => (
+                <Text key={id} wrap="truncate-end" inverse={!sidebar && cursor === start + i}>
+                  {`${cursor === start + i ? "› " : "  "}${id.padEnd(15)}${(s.harnessEnabled[id] ? "on" : "off").padEnd(13)}${(clientFound(id) ? "found" : "unknown").padEnd(13)}${hasConfiguration(id) ? "found" : "absent"}`}
+                </Text>
+              ))
+            : visible.slice(start, start + page).map((row, i) => {
+                const focused = !sidebar && start + i === cursor;
+                const label = row.plugin ? "↳ " + row.plugin.split("@")[0] + "/" + row.name : row.name;
+                const mark = row.diagnostics?.length ? "!" : row.outside ? "+" : " ";
                 return (
-                  <Box key={id} flexShrink={0}>
-                    <Text
-                      color={selected ? roles.cursor : undefined}
-                      inverse={selected}
-                    >
-                      {selected ? `${glyphs.pointer} ` : "  "}
-                      {id.padEnd(NAME_WIDTH)}
+                  <Text key={i} wrap="truncate-end">
+                    <Text inverse={focused}>
+                      {focused ? "›" : " "}
+                      {mark}
+                      {fit(label, nameWidth)}
                     </Text>
-                    <Text color={on ? roles.live : roles.parked}>
-                      {`${changed ? (on ? glyphs.stagedOn : glyphs.stagedOff) : " "}${on ? glyphs.live : glyphs.parked} ${on ? "on" : "off"}`.padStart(8)}
-                    </Text>
-                  </Box>
+                    {shownCols.map((id) => {
+                      const value = effectiveFlag(row, id, s.staged, s.profile);
+                      const changed = !row.plugin && s.staged.has(cellKey(row.kind, row.name, id));
+                      const differs = value !== row.flags[id] && row.flags[id] !== undefined;
+                      const glyph = value === undefined ? "-" : value ? "●" : "○";
+                      return (
+                        <Text
+                          key={id}
+                          inverse={focused && id === harness}
+                          color={value ? roles.live : roles.parked}
+                        >
+                          {fit(`${changed ? "*" : " "}${glyph}${differs ? "≠" : " "}`, cell)}
+                        </Text>
+                      );
+                    })}
+                  </Text>
                 );
               })}
-              <Box flexShrink={0}>
-                <Text color={roles.muted}>
-                  {"  "}Tab/Space/click toggle · w saves to config.yaml · Enter apply
-                </Text>
-              </Box>
-            </>
-          ) : (
-            <>
-              <Box flexShrink={0}>
-                <Text color={roles.muted}>
-                  {"  "}
-                  {"".padEnd(NAME_WIDTH)}
-                  {"tok".padStart(6)}
-                  {cols.map((h) => h.slice(0, 6).padStart(7)).join("")}
-                  {"  "}
-                  {`h:${state.harnessTab}  `}
-                  {rangeLabel}
-                  {mode === "search"
-                    ? `  /${state.query}█`
-                    : state.query
-                      ? `  filter:${state.query}`
-                      : ""}
-                </Text>
-              </Box>
-              <Box flexDirection="column" flexGrow={1} overflow="hidden">
-                {start > 0 ? (
-                  <Text color={roles.muted}>  ↑ {start} more</Text>
-                ) : null}
-                {slice.map((row, i) => {
-                  const abs = start + i;
-                  return (
-                    <RowView
-                      key={`${row.kind}:${row.plugin ?? "standalone"}:${row.name}:${row.basis ?? ""}`}
-                      row={row}
-                      cols={cols}
-                      activeCol={col}
-                      selected={abs === state.cursor && focus === "main"}
-                      staged={state.staged}
-                      profile={state.profile}
-                    />
-                  );
-                })}
-                {end < shown.length ? (
-                  <Text color={roles.muted}>
-                    {"  "}↓ {shown.length - end} more
-                  </Text>
-                ) : null}
-              </Box>
-            </>
+          {!count && (
+            <Text color="gray" wrap="truncate-end">
+              No resources · Enter to review profile changes
+            </Text>
           )}
         </Box>
       </Box>
-
-      <Box>
-        <Text color={roles.muted}>
-          {flash
-            ? flash
-            : mode === "copyTarget"
-              ? "↑↓ pick profile  Enter copy  Esc cancel"
-              : "[ ] panes  1/2/3/4 tabs  c/C copy skill|mcp  w save  Enter apply  Tab toggle  Esc"}
-        </Text>
-      </Box>
-    </Box>
-  );
-}
-
-function enabledOrder(flags: HarnessEnabled): HarnessId[] {
-  return HARNESSES.filter((id) => flags[id] !== false);
-}
-
-function RowView({
-  row,
-  cols,
-  activeCol,
-  selected,
-  staged,
-  profile,
-}: {
-  row: MatrixRow;
-  cols: HarnessId[];
-  activeCol: number;
-  selected: boolean;
-  staged: ViewState["staged"];
-  profile: Profile | undefined;
-}) {
-  const label = (row.plugin ? `↳ ${row.plugin.split("@")[0]}/${row.name}` : row.name).slice(0, NAME_WIDTH).padEnd(NAME_WIDTH);
-  const tok = formatTok(row.tokens ?? 0).padStart(6);
-  return (
-    <Box>
-      <Text color={selected ? roles.cursor : undefined} inverse={selected}>
-        {selected ? `${glyphs.pointer} ` : "  "}
-        {label}
+      <Text wrap="truncate-end" color="cyan">
+        {detail}
       </Text>
-      <Text color={roles.muted}>{tok}</Text>
-      {cols.map((h, i) => {
-        const live = row.flags[h];
-        const eff = effectiveFlag(row, h, staged, profile);
-        const changed = staged.has(cellKey(row.kind, row.name, h));
-        let glyph = "-";
-        let color: string | undefined = roles.muted;
-        if (eff === true) {
-          glyph = glyphs.live;
-          color = roles.live;
-        } else if (eff === false) {
-          glyph = glyphs.parked;
-          color = roles.parked;
-        } else if (live === undefined) {
-          glyph = "-";
-          color = roles.muted;
-        }
-        const mark = changed ? (eff ? glyphs.stagedOn : glyphs.stagedOff) : " ";
-        const focusCell = selected && i === activeCol;
-        return (
-          <Text
-            key={h}
-            color={focusCell ? roles.pending : color}
-            inverse={focusCell}
-          >
-            {` ${mark}${glyph} `.padStart(7)}
-          </Text>
-        );
-      })}
-      {row.plugin ? <Text color={roles.muted}>{`  inherited · ${row.plugin}`}</Text> : null}
+      <Text wrap="truncate-end" color={flash ? "yellow" : "gray"}>
+        {busy.current
+          ? "Checking…"
+          : flash ||
+            `d/e/C ${eligible.length} filtered · D/E ${counts[s.mainTab]} total · h ${s.harnessTab} · ${range} · /${s.query}`}
+      </Text>
+      <Text wrap="truncate-end">{instructions}</Text>
     </Box>
   );
+}
+
+function rowDetail(row: MatrixRow, id: HarnessId, editor: Editor) {
+  const s = editor.state;
+  const value = effectiveFlag(row, id, s.staged, s.profile);
+  const label = (v?: boolean) => (v === undefined ? "?" : v ? "on" : "off");
+  const note = editor.excluded.has(row.kind + "/" + row.name)
+    ? "excluded"
+    : row.plugin
+      ? "inherited " + row.plugin
+      : row.diagnostics?.[0] || row.clients?.[id] || (row.outside ? "outside profile" : "unverified");
+  return `${id} · draft ${label(value)} · file ${label(row.flags[id])} · client ${note}`;
 }

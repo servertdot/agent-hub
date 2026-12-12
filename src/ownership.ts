@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { present as existsSync, entries as readdir } from "./changes.ts";
+import { checkedName } from "./names.ts";
 import { join } from "node:path";
-import { parse as parseYaml } from "yaml";
+
 import { listProfiles, loadMcpCatalog } from "./config.ts";
 import {
   hubLibrarySkillsDir,
@@ -48,6 +48,7 @@ async function listWorkspaceProfileNames(): Promise<string[]> {
 }
 
 export async function findSkillOwners(name: string): Promise<SkillOwners> {
+  checkedName(name);
   const profiles: string[] = [];
   for (const p of await listWorkspaceProfileNames()) {
     const path = join(hubWorkspaceSkillsDir(p), name);
@@ -101,19 +102,14 @@ export function assertSkillAdoptAllowed(
 }
 
 export async function findMcpOwners(name: string): Promise<McpOwners> {
+  checkedName(name);
   const profiles: string[] = [];
   for (const p of await listWorkspaceProfileNames()) {
     const path = hubWorkspaceMcpPath(p);
     if (!existsSync(path)) continue;
-    try {
-      const raw = await readFile(path, "utf8");
-      const data = (parseYaml(raw) ?? {}) as {
-        mcpServers?: Record<string, unknown>;
-      };
-      if (data.mcpServers?.[name]) profiles.push(p);
-    } catch {
-      // ignore unreadable workspace catalogs
-    }
+    const { loadWorkspaceMcpCatalog } = await import("./profile-mcp.ts");
+    const data = await loadWorkspaceMcpCatalog(p);
+    if (data.mcpServers[name]) profiles.push(p);
   }
   const global = await loadMcpCatalog();
   return {
@@ -164,7 +160,7 @@ export function assertMcpAdoptAllowed(
 
 /** True if any other profile still has this skill in its workspace. */
 export function skillUsedElsewhere(
-  name: string,
+  _name: string,
   profileName: string,
   owners: SkillOwners,
 ): boolean {

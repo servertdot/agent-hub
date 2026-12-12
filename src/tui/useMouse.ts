@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { useStdout, useStdin } from "ink";
+import { useStdout, useStdin } from "./ink.ts";
 import {
   DISABLE_MOUSE,
   ENABLE_MOUSE,

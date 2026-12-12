@@ -1,15 +1,20 @@
-import { existsSync } from "node:fs";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { currentChanges, present as existsSync, writeText, original } from "./changes.ts";
+import { normalizeServer } from "./mcp-input.ts";
+import { realpath } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import { enabledAdapters } from "./adapters/index.ts";
-import { jsonConnectionFields, readJsonMcpFile } from "./adapters/json-mcp.ts";
-import { readTomlMcpServers } from "./adapters/toml-mcp.ts";
-import { copyMcpBetweenProfiles, loadWorkspaceMcpCatalog, saveWorkspaceMcpCatalog } from "./profile-mcp.ts";
+import { jsonConnectionFields } from "./adapters/json-mcp.ts";
+import {
+  resolveDefinition,
+  copyMcpBetweenProfiles,
+  loadWorkspaceMcpCatalog,
+  saveWorkspaceMcpCatalog,
+} from "./profile-mcp.ts";
 import { copySkillsBetweenProfiles, listWorkspaceSkills } from "./workspace.ts";
 import {
-  ensureHubLayout,
+  destinationProfile,
   loadConfig,
   loadMcpCatalog,
   loadProfile,
@@ -17,64 +22,19 @@ import {
   pendingMigrationSkills,
   saveProfile,
 } from "./config.ts";
-import { discoverMatrix } from "./discover.ts";
-import { harnessPaths, hubLibrarySkillsDir, hubMcpCatalogPath, hubWorkspaceSkillsDir } from "./paths.ts";
+import { readNativeServers, snapshot } from "./discover.ts";
+import { hubLibrarySkillsDir, hubMcpCatalogPath, hubWorkspaceSkillsDir } from "./paths.ts";
 import { copySkillPackage, isDuplicateSkill } from "./skill-contents.ts";
 import { canSnapshotMcpServer, scrubMcpCatalog, scrubMcpServer, type ScrubHit } from "./secrets.ts";
-import {
-  HARNESSES,
-  McpCatalogSchema,
-  McpServerSchema,
-  type HarnessId,
-  type McpCatalog,
-  type McpServer,
-  type Profile,
-} from "./types.ts";
+import { HARNESSES, McpCatalogSchema, type HarnessId, type McpCatalog, type Profile } from "./types.ts";
 
-function asMcpServer(raw: unknown, harness: HarnessId): McpServer | null {
-  if (!raw || typeof raw !== "object") return null;
-  const o = raw as Record<string, unknown>;
-  const out: McpServer = {};
-  if (typeof o.command === "string") out.command = o.command;
-  if (Array.isArray(o.args) && o.args.every((a) => typeof a === "string")) {
-    out.args = o.args as string[];
-  }
-  if (typeof o.url === "string") out.url = o.url;
-  if (harness === "antigravity" && typeof o.serverUrl === "string") out.url = o.serverUrl;
-  if (typeof o.cwd === "string") out.cwd = o.cwd;
-  if (o.type === "stdio" || o.type === "http" || o.type === "sse") {
-    out.type = o.type;
-  }
-  if (o.env && typeof o.env === "object") {
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(o.env as Record<string, unknown>)) {
-      if (typeof v === "string") env[k] = v;
-    }
-    if (Object.keys(env).length) out.env = env;
-  }
-  if (o.headers && typeof o.headers === "object") {
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(
-      o.headers as Record<string, unknown>,
-    )) {
-      if (typeof v === "string") headers[k] = v;
-    }
-    if (Object.keys(headers).length) out.headers = headers;
-  }
-  if (!out.command && !out.url) return null;
-  return out;
-}
-
-/** Merge MCP server defs from JSON harness files into the hub catalog. */
-export async function importMcpCatalog(opts?: {
-  overwrite?: boolean;
-}): Promise<{
+/** Merge normalized MCP server definitions from managed clients into the hub catalog. */
+export async function importMcpCatalog(opts?: { overwrite?: boolean }): Promise<{
   added: string[];
   skipped: string[];
   scrubbed: ScrubHit[];
   path: string;
 }> {
-  await ensureHubLayout();
   const cfg = await loadConfig();
   const catalog = await loadMcpCatalog();
   const added: string[] = [];
@@ -83,20 +43,15 @@ export async function importMcpCatalog(opts?: {
 
   const ads = enabledAdapters(cfg.harnesses);
   for (const ad of ads) {
-    const file = harnessPaths(ad.id).mcpFiles[0];
-    if (!file || !existsSync(file) || file.endsWith(".toml")) continue;
-    const data = await readJsonMcpFile(file);
-    for (const [name, raw] of Object.entries(data.mcpServers ?? {})) {
+    for (const [name, raw] of Object.entries(await readNativeServers(ad.id))) {
       if (catalog.mcpServers[name] && !opts?.overwrite) {
         skipped.push(`${name} (${ad.id})`);
         continue;
       }
-      const parsed = asMcpServer(raw, ad.id);
-      if (!parsed) {
-        skipped.push(`${name} (${ad.id}, unparseable)`);
-        continue;
-      }
+      const parsed = normalizeServer(name, raw);
       const { server, hits } = scrubMcpServer(name, parsed);
+      if (!canSnapshotMcpServer(name, server))
+        throw new Error(`Cannot safely import ${name}. Replace credentials with environment references.`);
       catalog.mcpServers[name] = server;
       scrubbed.push(...hits);
       added.push(`${name} ← ${ad.id}`);
@@ -113,7 +68,7 @@ export async function importMcpCatalog(opts?: {
   }
 
   const next: McpCatalog = McpCatalogSchema.parse(catalog);
-  await writeFile(hubMcpCatalogPath(), stringifyYaml(next), "utf8");
+  await writeText(hubMcpCatalogPath(), stringifyYaml(next));
   return { added, skipped, scrubbed, path: hubMcpCatalogPath() };
 }
 
@@ -122,12 +77,10 @@ export async function scrubExistingCatalog(): Promise<{
   hits: ScrubHit[];
   path: string;
 }> {
-  await ensureHubLayout();
-  await ensureHubLayout();
   const catalog = await loadMcpCatalog();
   const { servers, hits } = scrubMcpCatalog(catalog.mcpServers);
   const next: McpCatalog = McpCatalogSchema.parse({ mcpServers: servers });
-  await writeFile(hubMcpCatalogPath(), stringifyYaml(next), "utf8");
+  await writeText(hubMcpCatalogPath(), stringifyYaml(next));
   return { hits, path: hubMcpCatalogPath() };
 }
 
@@ -138,6 +91,7 @@ export async function scrubExistingCatalog(): Promise<{
 export async function seedLabProfile(opts?: {
   from?: string;
 }): Promise<{ path: string; extras: string[] }> {
+  await destinationProfile("lab");
   const fromName = opts?.from ?? "stable";
   let base = await loadProfileIfExists(fromName);
   if (!base) {
@@ -163,7 +117,8 @@ export async function seedLabProfile(opts?: {
     const names = await listWorkspaceSkills(fromName);
     if (names.length) await copySkillsBetweenProfiles({ fromProfile: fromName, toProfile: "lab", names });
     const servers = Object.keys((await loadWorkspaceMcpCatalog(fromName)).mcpServers);
-    if (servers.length) await copyMcpBetweenProfiles({ fromProfile: fromName, toProfile: "lab", names: servers });
+    if (servers.length)
+      await copyMcpBetweenProfiles({ fromProfile: fromName, toProfile: "lab", names: servers });
   }
   const path = await saveProfile({
     name: "lab",
@@ -181,83 +136,71 @@ export async function seedLabProfile(opts?: {
 async function planSkillSnapshot(profileName: string, name: string, source: string) {
   const root = hubWorkspaceSkillsDir(profileName);
   const dest = join(root, name);
-  const from = await realpath(source);
+  const from = await realpath(original(source)!);
   if (existsSync(dest)) {
-    if (from === await realpath(dest) || await isDuplicateSkill(from, dest)) return;
+    if (from === (await realpath(dest)) || (await isDuplicateSkill(from, dest))) return;
     throw new Error(`skill conflict: kept ${source} and ${dest}`);
   }
   const library = join(hubLibrarySkillsDir(), name);
-  if (existsSync(library) && from === await realpath(library)) return;
+  if (existsSync(library) && from === (await realpath(library))) return;
   return { from, dest };
 }
 
-/** A workspace has one definition per name. Capture shared settings only when
- * all installed copies agree and the definition can be stored as-is. Otherwise
- * keep the live harness definitions and capture their individual enable flags. */
-async function planMcpSnapshot(profileName: string, ads: ReturnType<typeof enabledAdapters>) {
+/** Preserve native differences. A local-only override always masks the global fallback. */
+async function planMcpSnapshot(profileName: string, inventory: Awaited<ReturnType<typeof snapshot>>) {
   const current = await loadWorkspaceMcpCatalog(profileName);
-  const definitions = new Map<string, McpServer | null>();
-  for (const ad of ads) {
-    const file = harnessPaths(ad.id).mcpFiles[0];
-    if (!file || !existsSync(file)) continue;
-    const servers = ad.id === "codex"
-      ? readTomlMcpServers(await readFile(file, "utf8"))
-      : (await readJsonMcpFile(file)).mcpServers ?? {};
-    for (const [name, raw] of Object.entries(servers)) {
-      const entry = raw as Record<string, unknown>;
-      const normalized: Record<string, unknown> = { ...entry };
-      if (ad.id === "codex") {
-        if (entry.http_headers !== undefined) normalized.headers = entry.http_headers;
-        if (Array.isArray(entry.env_vars) && entry.env_vars.every((v) => typeof v === "string")) {
-          const env: Record<string, string> = {
-            ...(entry.env && typeof entry.env === "object" ? (entry.env as Record<string, string>) : {}),
-          };
-          for (const v of entry.env_vars as string[]) {
-            if (!(v in env)) env[v] = `$${v}`;
-          }
-          if (Object.keys(env).length) normalized.env = env;
-        }
-      }
-      if (ad.id === "antigravity" && entry.serverUrl !== undefined) {
-        normalized.url = entry.serverUrl;
-      }
-      const parsed = McpServerSchema.safeParse(normalized);
-      let value: McpServer | null = null;
-      if (parsed.success && (parsed.data.command || parsed.data.url)) {
-        const existing = current.mcpServers[name];
-        const candidate =
-          existing &&
-          !existing.preserveHarnessSettings &&
-          ad.id !== "codex" &&
-          isDeepStrictEqual(
-            jsonConnectionFields(ad.id, existing),
-            jsonConnectionFields(ad.id, parsed.data),
-          )
-            ? existing
-            : parsed.data;
-        if (isDeepStrictEqual(existing, candidate) || canSnapshotMcpServer(name, candidate)) {
-          value = candidate;
-        }
-      }
-      const previous = definitions.get(name);
-      definitions.set(name, previous === undefined || isDeepStrictEqual(previous, value) ? value : null);
-    }
-  }
   const next = { ...current.mcpServers };
-  for (const [name, server] of definitions) {
-    next[name] = server ?? { ...current.mcpServers[name], preserveHarnessSettings: true };
+  const names = new Set(inventory.live.flatMap((h) => Object.keys(h.servers)));
+  for (const name of names) {
+    const byHarness: NonNullable<import("./types.ts").WorkspaceMcpServer["byHarness"]> = {};
+    const previous = current.mcpServers[name];
+    let keepFallback = false;
+    for (const id of HARNESSES) {
+      if (inventory.cfg.harnesses[id]) continue;
+      if (!previous?.byHarness?.[id] && !inventory.profile?.mcp[name]) continue;
+      const saved = resolveDefinition(previous, id);
+      // An omitted definition leaves this client on the global catalog.
+      // Promoting another client's capture to a common value would mask it.
+      if (saved) byHarness[id] = saved;
+      else keepFallback = true;
+    }
+    for (const { ad, servers } of inventory.live) {
+      if (!Object.hasOwn(servers, name)) continue;
+      const parsed = normalizeServer(name, servers[name]);
+      const existing = resolveDefinition(current.mcpServers[name], ad.id);
+      // JSON clients inherit same-name environment references without serializing them.
+      const candidate =
+        existing &&
+        !("preserveHarnessSettings" in existing) &&
+        ad.id !== "codex" &&
+        isDeepStrictEqual(jsonConnectionFields(ad.id, existing), jsonConnectionFields(ad.id, parsed))
+          ? existing
+          : parsed;
+      byHarness[ad.id] = canSnapshotMcpServer(name, candidate)
+        ? candidate
+        : { preserveHarnessSettings: true };
+      if (existing && !isDeepStrictEqual(existing, byHarness[ad.id]))
+        currentChanges()?.warnings.push(`Replacing saved MCP settings for ${ad.id}/${name}.`);
+    }
+    const values = Object.values(byHarness);
+    const first = values[0]!;
+    next[name] = !keepFallback && values.every((v) => isDeepStrictEqual(first, v)) ? first : { byHarness };
   }
   return isDeepStrictEqual(next, current.mcpServers) ? undefined : { mcpServers: next };
 }
 
-/** Snapshot enabled harnesses, including installations outside the active workspace. */
-export async function captureProfileFromDiscovery(
-  name: string,
-): Promise<string> {
-  const rows = await discoverMatrix({ includeLive: true, withCosts: false });
+export async function captureProfileFromDiscovery(name: string, project?: string): Promise<string> {
+  await destinationProfile(name);
+  const inventory = await snapshot({ profileName: name, project, withCosts: false });
+  const { rows, cfg, profile: previous } = inventory;
   const skills: Record<string, Record<HarnessId, boolean>> = {};
   const mcp: Record<string, Record<HarnessId, boolean>> = {};
-  const plugins: NonNullable<Profile["plugins"]> = {};
+  const plugins: NonNullable<Profile["plugins"]> = cfg.harnesses.claude ? {} : { ...previous?.plugins };
+  const unmanaged = HARNESSES.filter((id) => !cfg.harnesses[id]);
+  if (previous && unmanaged.length)
+    currentChanges()?.warnings.push(
+      `Keeping saved settings for unmanaged clients: ${unmanaged.join(", ")}.`,
+    );
   const copies: Array<{ from: string; dest: string }> = [];
 
   for (const r of rows) {
@@ -266,24 +209,36 @@ export async function captureProfileFromDiscovery(
       plugins[r.name] = { claude: r.flags.claude === true };
       continue;
     }
+    const old = r.kind === "skill" ? previous?.skills[r.name] : previous?.mcp[r.name];
     const flags = {} as Record<HarnessId, boolean>;
     for (const h of HARNESSES) {
-      flags[h] = r.flags[h] === true;
+      flags[h] = cfg.harnesses[h] ? r.flags[h] === true : old?.[h] === true;
+      if (old?.[h] && !flags[h])
+        currentChanges()?.warnings.push(`Clearing saved ${r.kind} flag for ${h}/${r.name}.`);
     }
+    const retained = unmanaged.some((id) => old?.[id]);
     if (r.kind === "skill") {
+      const live =
+        inventory.live.flatMap((h) => h.skills).find((ref) => ref.name === r.name) ??
+        inventory.shared.find((ref) => ref.name === r.name);
+      if (!live && !retained && !inventory.workspace.some((ref) => ref.name === r.name)) continue;
       skills[r.name] = flags;
-      if (r.basis) {
-        const copy = await planSkillSnapshot(name, r.name, r.basis);
+      if (live) {
+        const copy = await planSkillSnapshot(name, r.name, live.path);
         if (copy) copies.push(copy);
       }
-    } else mcp[r.name] = flags;
+    } else if (
+      retained ||
+      inventory.live.some((h) => Object.hasOwn(h.servers, r.name)) ||
+      (old && unmanaged.some((id) => resolveDefinition(inventory.local.mcpServers[r.name], id)))
+    )
+      mcp[r.name] = flags;
   }
 
-  const cfg = await loadConfig();
-  const catalog = await planMcpSnapshot(name, enabledAdapters(cfg.harnesses));
+  const catalog = await planMcpSnapshot(name, inventory);
   for (const [skill, previous] of Object.entries(await pendingMigrationSkills())) {
     if (!existsSync(join(hubLibrarySkillsDir(), skill, "SKILL.md"))) continue;
-    const flags = skills[skill] ?? {} as Record<HarnessId, boolean>;
+    const flags = skills[skill] ?? ({} as Record<HarnessId, boolean>);
     for (const h of HARNESSES) flags[h] = flags[h] === true || (cfg.harnesses[h] && previous[h] === true);
     skills[skill] = flags;
   }

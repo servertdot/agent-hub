@@ -1,15 +1,8 @@
-import {
-  readdir,
-  lstat,
-  symlink,
-  unlink,
-  mkdir,
-  rename,
-  readlink,
-  rm,
-} from "node:fs/promises";
+import { lstat, readlink } from "node:fs/promises";
+import { entries as readdir, present as existsSync, directory, linkPath as symlink, movePath as rename, removePath } from "../changes.ts";
+import { checkedName } from "../names.ts";
 import { join, resolve } from "node:path";
-import { existsSync } from "node:fs";
+
 import type { HarnessId, OpResult, SkillRef } from "../types.ts";
 import { hubLibrarySkillsDir } from "../paths.ts";
 import { isDuplicateSkill, replaceSkillSymlink } from "../skill-contents.ts";
@@ -22,18 +15,13 @@ export async function listSkillDirs(
   const out: SkillRef[] = [];
   const seen = new Set<string>();
   for (const root of roots) {
-    if (!existsSync(root)) continue;
-    let entries: string[];
-    try {
-      entries = await readdir(root);
-    } catch {
-      continue;
-    }
+    const entries = await readdir(root);
     for (const name of entries) {
       if (name.startsWith(".")) continue;
       const path = join(root, name);
       const skillMd = join(path, "SKILL.md");
       if (!existsSync(skillMd)) continue;
+      checkedName(name);
       if (seen.has(name)) continue;
       seen.add(name);
       out.push({ name, path, source: `${source}:${root}` });
@@ -57,9 +45,9 @@ export async function setSkillLink(opts: {
   vacated?: boolean;
 }): Promise<OpResult> {
   const { harness, targetDir, name, sourcePath, enabled, dryRun } = opts;
-  const dest = join(targetDir, name);
+  const dest = join(targetDir, checkedName(name));
   const action = enabled ? "enable" : "disable";
-  const st = dryRun && opts.vacated ? undefined : await lstat(dest).catch((err: NodeJS.ErrnoException) => {
+  const st = opts.vacated ? undefined : await lstat(dest).catch((err: NodeJS.ErrnoException) => {
     if (err.code !== "ENOENT") throw err;
     return undefined;
   });
@@ -91,7 +79,7 @@ export async function setSkillLink(opts: {
         detail: `symlink ${dest} -> ${sourcePath}`,
       };
     }
-    await mkdir(targetDir, { recursive: true });
+    await directory(targetDir);
     if (st) {
       await replaceSkillSymlink(dest, sourcePath);
     } else {
@@ -103,7 +91,7 @@ export async function setSkillLink(opts: {
       name,
       action,
       status: "ok",
-      detail: `linked ${dest}`,
+      detail: `symlink ${dest} → ${sourcePath}`,
     };
   }
 
@@ -129,7 +117,7 @@ export async function setSkillLink(opts: {
         detail: `unlink ${dest}`,
       };
     }
-    await unlink(dest);
+    await removePath(dest);
     return {
       harness,
       kind: "skill",
@@ -153,7 +141,7 @@ export async function setSkillLink(opts: {
         detail: `would move ${dest} → ${lib}`,
       };
     }
-    await mkdir(hubLibrarySkillsDir(), { recursive: true });
+    await directory(hubLibrarySkillsDir());
     await rename(dest, lib);
     return {
       harness,
@@ -177,7 +165,7 @@ export async function setSkillLink(opts: {
       detail: `would rm duplicate ${dest} (library has ${name})`,
     };
   }
-  await rm(dest, { recursive: true, force: true });
+  await removePath(dest);
   return {
     harness,
     kind: "skill",

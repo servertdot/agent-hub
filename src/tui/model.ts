@@ -113,6 +113,7 @@ export function baselineFlag(
   const fromProfile = profileDesired(profile, row.kind, row.name, harness);
   if (fromProfile !== undefined) return fromProfile;
   if (row.kind === "plugin" && profile && harness === "claude") return false;
+  if (row.outside && profile && row.flags[harness] !== undefined) return false;
   return row.flags[harness];
 }
 
@@ -161,10 +162,11 @@ export function setKindFlags(
   state: ViewState,
   kind: ResourceKind,
   enabled: boolean,
-  harnesses: readonly HarnessId[] = HARNESSES,
+  harnesses: readonly HarnessId[] = harnessColumns(state.harnessTab, state.harnessEnabled),
+  wholeTab = false,
 ): ViewState {
   const staged = new Map(state.staged);
-  for (const row of state.rows) {
+  for (const row of visibleRows({ ...state, mainTab: kind, query: wholeTab ? "" : state.query })) {
     if (row.kind !== kind || row.plugin) continue;
     for (const h of harnesses) {
       if (row.kind === "plugin" && h !== "claude") continue;
@@ -236,7 +238,7 @@ export function visibleRows(state: ViewState): MatrixRow[] {
       }
     }
     if (!q) return true;
-    return r.name.toLowerCase().includes(q) || (r.plugin?.toLowerCase().includes(q) ?? false);
+    return r.name.toLowerCase().includes(q) || !!r.metadataName?.toLowerCase().includes(q) || !!r.plugin?.toLowerCase().includes(q);
   });
   if (state.sort === "cost") {
     return [...filtered].sort((a, b) => {
@@ -291,6 +293,7 @@ export function buildFullProfile(state: ViewState, description?: string): Profil
 
   for (const row of state.rows) {
     if (row.plugin) continue;
+    if (row.outside && !HARNESSES.some(id => state.staged.has(cellKey(row.kind, row.name, id)))) continue;
     const flags = {} as Record<HarnessId, boolean>;
     for (const h of HARNESSES) {
       flags[h] =

@@ -1,69 +1,31 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { mkdir, realpath, rm, symlink } from "node:fs/promises";
+import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { HARNESSES, type HarnessId, type Profile } from "./types.ts";
+import type { Profile } from "./types.ts";
+import { fixture, flags } from "./fixture.ts";
 
+let f: Awaited<ReturnType<typeof fixture>>;
 let root: string;
-const flags = (...enabled: HarnessId[]) =>
-  Object.fromEntries(
-    HARNESSES.map((id) => [id, enabled.includes(id)]),
-  ) as Record<HarnessId, boolean>;
-
-async function put(path: string, value: unknown) {
-  const dest = join(root, path);
-  await mkdir(dirname(dest), { recursive: true });
-  await writeFile(
-    dest,
-    typeof value === "string" ? value : JSON.stringify(value),
-  );
-}
-
-async function read(path: string) {
-  return readFile(join(root, path), "utf8");
-}
+const put = (path: string, value: unknown) => f.put(path, value);
+const read = (path: string) => f.read(path);
 
 async function cli(...args: string[]) {
-  const proc = Bun.spawn(
-    [process.execPath, join(import.meta.dir, "cli.ts"), ...args],
-    {
-      env: {
-        ...process.env,
-        HOME: root,
-        AGENT_HUB_DIR: join(root, "hub"),
-        CLAUDE_CONFIG_DIR: join(root, ".claude"),
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-  const [out, err, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  const { code, out, err } = await f.run(args);
   if (code !== 0)
     throw new Error(`${args.join(" ")} exited ${code}\n${out}\n${err}`);
   return out;
 }
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "ahub-flow-"));
+  f = await fixture();
+  root = f.root;
   await put("hub/config.yaml", {
     harnesses: flags("cursor", "codex", "claude"),
   });
 });
-afterEach(() => rm(root, { recursive: true, force: true }));
+afterEach(() => f.clean());
 
 test("diff and apply select the target workspace, including copied and incoming skills", async () => {
   for (const name of ["stable", "lab"]) {
@@ -80,10 +42,10 @@ test("diff and apply select the target workspace, including copied and incoming 
   });
   await put("hub/workspaces/lab/skills/exclusive/SKILL.md", "exclusive");
   await put(".cursor/skills/incoming/SKILL.md", "incoming");
-  const before = await cli("diff", "lab");
+  const before = await cli("diff", "lab", "--external", "import");
   expect(await read(".cursor/skills/review/SKILL.md")).toBe("stable");
   expect(JSON.parse(await read("hub/state.json")).activeProfile).toBe("stable");
-  const after = await cli("apply", "lab");
+  const after = await cli("apply", "lab", "--external", "import");
   for (const name of ["review", "exclusive", "incoming"]) {
     expect(before).toContain(`cursor/skill/${name} would-enable`);
     expect(after).toContain(`cursor/skill/${name} enable`);
@@ -185,7 +147,7 @@ test("first migration and profile save preserve per-harness skills, MCP and plug
   expect(profile.skills).toEqual({ local: flags("cursor") });
   expect(profile.mcp).toEqual({ docs: flags("cursor"), paused: flags() });
   expect(profile.plugins?.["review@demo"]?.claude).toBe(true);
-  await cli("apply", "stable");
+  await cli("apply", "stable", "--project", root);
   expect(await read(".cursor/skills/local/SKILL.md")).toBe("cursor only");
   expect(existsSync(join(root, ".codex/skills/local"))).toBe(false);
   expect(
@@ -282,7 +244,7 @@ test("first migration leaves different same-name packages on their original harn
   expect(result).toContain(join(root, ".cursor/skills/review"));
   expect(result).toContain(join(root, ".codex/skills/review"));
   await cli("profile", "save", "stable");
-  await cli("apply", "stable");
+  await cli("apply", "stable", "--external", "keep");
   expect(await read(".cursor/skills/review/SKILL.md")).toBe("cursor version");
   expect(await read(".codex/skills/review/SKILL.md")).toBe("codex version");
 });
@@ -391,3 +353,142 @@ test("same-name $ENV refs inherit across Antigravity, Cursor, and Codex and surv
     TRACKER_BASE_URL: "https://tracker.invalid/api/v1",
   });
 });
+
+test("a disabled server with common settings restores the captured connection work → lab → work", async () => {
+  const ids = flags("cursor", "codex", "pi");
+  await put("hub/config.yaml", { harnesses: ids });
+  const work = { command: "work-command", args: ["--stage", "work"], env: { STAGE: "work" } };
+  await put(".cursor/mcp.json", { mcpServers: { demo: { ...work, timeout: 42 } } });
+  await put(".pi/agent/mcp.json", { mcpServers: { demo: { ...work, enabled: false, custom: "kept" } } });
+  await put(
+    ".codex/config.toml",
+    '[mcp_servers.demo]\ncommand="work-command"\nargs=["--stage", "work"]\nenv={STAGE="work"}\nstartup_timeout_sec=7\n',
+  );
+  const project = await realpath(f.cwd);
+  const slug = project.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/^-/, "");
+  const disabled = ".cursor/projects/" + slug + "/mcp-disabled.json";
+  await put(disabled, ["demo"]);
+  await cli("profile", "save", "work", "--project", project);
+  expect(parseYaml(await read("hub/workspaces/work/mcp.yaml")).mcpServers.demo).toEqual(work);
+  await put("hub/profiles/lab.yaml", { name: "lab", mcp: { demo: ids } });
+  await put("hub/workspaces/lab/mcp.yaml", {
+    mcpServers: { demo: { command: "lab-command", args: ["--lab"], env: { MODE: "test" } } },
+  });
+  for (const name of ["work", "lab"]) await cli("apply", name, "--project", project);
+  expect(JSON.parse(await read(".pi/agent/mcp.json")).mcpServers.demo.command).toBe("lab-command");
+  const preview = await cli("diff", "work", "--project", project);
+  expect(preview).toMatch(/pi\/mcp\/demo .*update .*command/);
+  await cli("apply", "work", "--project", project);
+  expect(JSON.parse(await read(".pi/agent/mcp.json")).mcpServers.demo).toEqual({
+    ...work,
+    enabled: false,
+    custom: "kept",
+  });
+  expect(JSON.parse(await read(".cursor/mcp.json")).mcpServers.demo).toEqual({ ...work, timeout: 42 });
+  expect(JSON.parse(await read(disabled))).toEqual(["demo"]);
+  expect(Bun.TOML.parse(await read(".codex/config.toml"))).toMatchObject({
+    mcp_servers: { demo: { ...work, startup_timeout_sec: 7 } },
+  });
+  expect(await cli("diff", "work", "--project", project)).toContain("(no changes)");
+});
+
+test("disabled MCP projection respects credentials and local-only settings and leaves missing servers absent", async () => {
+  await put("hub/config.yaml", { harnesses: flags("pi", "codex") });
+  await put("hub/profiles/p.yaml", { name: "p", mcp: { docs: flags(), absent: flags(), global: flags() } });
+  const local = "hub/workspaces/p/mcp.yaml";
+  const absent = { type: "sse", url: "https://example.invalid/events" };
+  await put(local, { mcpServers: { docs: { command: "target" }, absent } });
+  await put("hub/catalog/mcp.yaml", { mcpServers: { global: { command: "default" } } });
+  const pi = ".pi/agent/mcp.json";
+  const docs = { command: "local", env: { TOKEN: "SECRET_MARKER" }, enabled: false };
+  const global = { command: "mine", enabled: false };
+  await put(pi, { mcpServers: { docs, global } });
+  const before = await f.tree();
+  const result = await f.run(["apply", "p"]);
+  expect(result.code).toBe(2);
+  expect(result.out).toContain("Cannot safely replace");
+  expect(result.out + result.err).not.toContain("SECRET_MARKER");
+  expect(await f.tree()).toEqual(before);
+  await cli("apply", "p", "--external", "keep");
+  await put(local, { mcpServers: { docs: { preserveHarnessSettings: true }, absent } });
+  expect(await cli("apply", "p")).toContain("local only");
+  expect(JSON.parse(await read(pi))).toEqual({ mcpServers: { docs, global } });
+  expect(existsSync(join(root, ".codex/config.toml"))).toBe(false);
+});
+
+test("overwriting a snapshot preserves unmanaged flags, overrides and private resources", async () => {
+  const both = flags("codex", "pi");
+  await put("hub/config.yaml", { harnesses: both });
+  await put(
+    ".codex/config.toml",
+    '[mcp_servers.demo]\ncommand="codex-demo"\n[mcp_servers.private]\ncommand="only-codex"\n[mcp_servers.paused]\ncommand="codex-paused"\nenabled=false\n',
+  );
+  await put(".codex/skills/foo/SKILL.md", "private");
+  const pi = ".pi/agent/mcp.json";
+  await put(pi, { mcpServers: { demo: { command: "pi-demo" }, paused: { command: "pi-paused" } } });
+  await cli("profile", "save", "work");
+  await put("hub/config.yaml", { harnesses: flags("pi") });
+  await put(pi, { mcpServers: { demo: { command: "pi-new" }, paused: { command: "pi-paused" } } });
+  const before = await f.tree();
+  const preview = await cli("profile", "save", "work", "--dry-run");
+  expect(preview).toContain("codex");
+  expect(preview).toContain("pi/demo");
+  expect(await f.tree()).toEqual(before);
+  await cli("profile", "save", "work");
+  const profile = parseYaml(await read("hub/profiles/work.yaml"));
+  expect(profile.skills.foo).toEqual(flags("codex"));
+  expect(profile.mcp.demo).toEqual(both);
+  expect(profile.mcp.private).toEqual(flags("codex"));
+  expect(profile.mcp.paused).toEqual(flags("pi"));
+  const catalog = parseYaml(await read("hub/workspaces/work/mcp.yaml")).mcpServers;
+  expect(catalog.demo.byHarness).toEqual({ codex: { command: "codex-demo" }, pi: { command: "pi-new" } });
+  expect(catalog.paused.byHarness.codex.command).toBe("codex-paused");
+  await put("hub/config.yaml", { harnesses: both });
+  const diff = await cli("diff", "work", "--external", "keep");
+  expect(diff).not.toContain("codex/mcp/demo would-disable");
+  expect(diff).not.toContain("codex/mcp/private would-disable");
+  expect(diff).not.toContain("codex/mcp/paused would-disable");
+});
+
+for (const withPiOverride of [false, true]) {
+  test(
+    "resaving keeps Codex inheriting the global MCP " +
+      (withPiOverride ? "beside a pi override" : "without a local definition"),
+    async () => {
+      const both = flags("codex", "pi");
+      const company = { command: "company-tool", args: ["--config", "company"] };
+      const local = "hub/workspaces/work/mcp.yaml";
+      const catalog = "hub/catalog/mcp.yaml";
+      await put("hub/config.yaml", { harnesses: both });
+      await put("hub/profiles/work.yaml", { name: "work", mcp: { demo: both } });
+      await put(catalog, { mcpServers: { demo: company } });
+      if (withPiOverride)
+        await put(local, { mcpServers: { demo: { byHarness: { pi: { command: "pi-before" } } } } });
+      await cli("apply", "work");
+      const original = await read(".codex/config.toml");
+      await put("hub/config.yaml", { harnesses: flags("pi") });
+      await put(".pi/agent/mcp.json", { mcpServers: { demo: { command: "pi-only" } } });
+      const before = await f.tree();
+      expect(await cli("profile", "save", "work", "--dry-run")).toContain("codex");
+      expect(await f.tree()).toEqual(before);
+      await cli("profile", "save", "work");
+      expect(parseYaml(await read(local)).mcpServers.demo).toEqual({
+        byHarness: { pi: { command: "pi-only" } },
+      });
+      expect(parseYaml(await read("hub/profiles/work.yaml")).mcp.demo).toEqual(both);
+      await put("hub/config.yaml", { harnesses: both });
+      expect(await cli("diff", "work")).toContain("(no changes)");
+      await cli("apply", "work");
+      expect(await read(".codex/config.toml")).toBe(original);
+      const updated = { ...company, command: "company-v2" };
+      await put(catalog, { mcpServers: { demo: updated } });
+      expect(await cli("diff", "work")).toContain("codex/mcp/demo would-enable");
+      await cli("apply", "work");
+      expect(Bun.TOML.parse(await read(".codex/config.toml"))).toMatchObject({
+        mcp_servers: { demo: updated },
+      });
+      expect(JSON.parse(await read(".pi/agent/mcp.json")).mcpServers.demo).toEqual({ command: "pi-only" });
+    },
+    15000,
+  );
+}

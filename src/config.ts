@@ -1,13 +1,13 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import type { z } from "zod";
 import {
   HARNESSES,
   HubConfigSchema,
   McpCatalogSchema,
   ProfileSchema,
   type HubConfig,
+  type HarnessFlags,
   type HarnessId,
   type McpCatalog,
   type Profile,
@@ -19,41 +19,65 @@ import {
   hubMcpCatalogPath,
   hubProfilesDir,
   hubStatePath,
+  hubWorkspaceSkillsDir,
   hubWorkspacesDir,
 } from "./paths.ts";
+import { checkedName, checkParents } from "./names.ts";
+import { directory, entries, readText, writeText } from "./changes.ts";
 
-/** Legacy harness roots are always scanned. Antigravity is opt-in. */
-export async function skillImportHarnesses() {
+export async function targetFlags(harness?: HarnessId): Promise<HarnessFlags> {
   const { harnesses } = await loadConfig();
-  return HARNESSES.filter(id => id !== "antigravity" || harnesses.antigravity);
+  if (!HARNESSES.some((id) => harnesses[id]))
+    throw new Error("No managed clients. Enable a harness first.");
+  if (harness && !harnesses[harness]) throw new Error("Disabled harness " + harness);
+  return Object.fromEntries(
+    HARNESSES.map((id) => [id, harness ? id === harness : harnesses[id]]),
+  ) as HarnessFlags;
 }
 
-export async function ensureHubLayout(): Promise<void> {
-  await mkdir(hubDir(), { recursive: true });
-  await mkdir(hubProfilesDir(), { recursive: true });
-  await mkdir(dirname(hubMcpCatalogPath()), { recursive: true });
-  await mkdir(hubLibrarySkillsDir(), { recursive: true });
-  await mkdir(hubWorkspacesDir(), { recursive: true });
+export async function skillImportHarnesses() {
+  const { harnesses } = await loadConfig();
+  return HARNESSES.filter((id) => harnesses[id]);
+}
 
-  if (!existsSync(hubConfigPath())) {
-    const cfg: HubConfig = HubConfigSchema.parse({});
-    await writeFile(hubConfigPath(), stringifyYaml(cfg), "utf8");
+export async function ensureHubLayout() {
+  for (const path of [
+    hubProfilesDir(),
+    dirname(hubMcpCatalogPath()),
+    hubLibrarySkillsDir(),
+    hubWorkspacesDir(),
+  ]) {
+    checkParents(hubDir(), join(path, "entry"));
+    await directory(path);
   }
-  if (!existsSync(hubMcpCatalogPath())) {
-    const cat: McpCatalog = McpCatalogSchema.parse({ mcpServers: {} });
-    await writeFile(hubMcpCatalogPath(), stringifyYaml(cat), "utf8");
+  if ((await readText(hubConfigPath())) === undefined)
+    await writeText(hubConfigPath(), stringifyYaml(HubConfigSchema.parse({})));
+  if ((await readText(hubMcpCatalogPath())) === undefined)
+    await writeText(hubMcpCatalogPath(), stringifyYaml({ mcpServers: {} }));
+}
+
+/** YAML diagnostics must not expose pasted credentials, including parser source excerpts. */
+export function parseDocument<T>(path: string, text: string, schema: z.ZodType<T>): T {
+  let raw: unknown;
+  try {
+    raw = parseYaml(text);
+  } catch {
+    throw new Error(`Invalid YAML in ${path}`);
   }
+  const result = schema.safeParse(raw);
+  if (!result.success) {
+    const key = result.error.issues[0]?.path.slice(0, 2).join(".");
+    throw new Error(`Incompatible schema in ${path}${key ? " at " + key : ""}`);
+  }
+  return result.data;
 }
 
 export async function loadConfig(): Promise<HubConfig> {
-  if (!existsSync(hubConfigPath())) return HubConfigSchema.parse({});
-  const raw = await readFile(hubConfigPath(), "utf8");
-  return HubConfigSchema.parse(parseYaml(raw) ?? {});
+  const path = hubConfigPath();
+  return parseDocument(path, (await readText(path)) ?? "{}", HubConfigSchema);
 }
 
-/** Write hub config (merges with current file so catalog/other keys survive). */
 export async function saveConfig(patch: Partial<HubConfig>): Promise<string> {
-  await ensureHubLayout();
   const current = await loadConfig();
   const next = HubConfigSchema.parse({
     ...current,
@@ -62,85 +86,126 @@ export async function saveConfig(patch: Partial<HubConfig>): Promise<string> {
     catalog: patch.catalog ?? current.catalog,
   });
   const path = hubConfigPath();
-  await writeFile(path, stringifyYaml(next), "utf8");
+  await writeText(path, stringifyYaml(next));
   return path;
 }
 
-export async function loadProfile(name: string): Promise<Profile> {
-  const profile = await loadProfileIfExists(name);
-  if (!profile) throw new Error(`profile not found: ${name} (${hubProfilesDir()}/${name}.yaml)`);
-  return profile;
+export function validateWorkspace(name: string) {
+  checkParents(hubDir(), join(hubWorkspaceSkillsDir(name), "entry"));
+}
+
+export async function profileFile(name: string) {
+  const base = join(hubProfilesDir(), checkedName(name, "profile"));
+  checkParents(hubDir(), base);
+  const yaml = await readText(base + ".yaml");
+  const yml = await readText(base + ".yml");
+  return parseProfileFiles(name, yaml, yml);
+}
+
+export function parseProfileFiles(name: string, yaml?: string, yml?: string) {
+  const base = join(hubProfilesDir(), checkedName(name, "profile"));
+  if (yaml !== undefined && yml !== undefined) throw new Error(`Ambiguous profile: ${base}.yaml and .yml`);
+  const path = base + (yml === undefined ? ".yaml" : ".yml");
+  const raw = yaml ?? yml;
+  if (raw === undefined) return { path, profile: undefined };
+  const profile = parseDocument(
+    path,
+    raw,
+    ProfileSchema.extend({ name: ProfileSchema.shape.name.default(name) }),
+  );
+  if (profile.name !== name) throw new Error(`Profile name does not match filename: ${path}`);
+  return { path, profile };
 }
 
 export async function loadProfileIfExists(name: string): Promise<Profile | undefined> {
-  const path = `${hubProfilesDir()}/${name}.yaml`;
-  if (!existsSync(path)) return undefined;
-  const raw = await readFile(path, "utf8");
-  const data = parseYaml(raw) ?? {};
-  return ProfileSchema.parse({ ...data, name: data.name ?? name });
+  return (await profileFile(name)).profile;
+}
+
+export async function loadProfile(name: string): Promise<Profile> {
+  const { path, profile } = await profileFile(name);
+  if (!profile) throw new Error(`Profile not found: ${path}`);
+  return profile;
+}
+
+export async function destinationProfile(name: string): Promise<Profile> {
+  validateWorkspace(name);
+  return (await loadProfileIfExists(name)) ?? { name, skills: {}, mcp: {} };
 }
 
 export async function saveProfile(profile: Profile): Promise<string> {
-  await ensureHubLayout();
-  const path = `${hubProfilesDir()}/${profile.name}.yaml`;
-  const parsed = ProfileSchema.parse(profile);
-  await writeFile(path, stringifyYaml(parsed), "utf8");
+  validateWorkspace(profile.name);
+  const { path } = await profileFile(profile.name);
+  await writeText(path, stringifyYaml(ProfileSchema.parse(profile)));
   return path;
 }
 
 export async function listProfiles(): Promise<string[]> {
-  if (!existsSync(hubProfilesDir())) return [];
-  const { readdir } = await import("node:fs/promises");
-  const files = await readdir(hubProfilesDir());
-  return files
-    .filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"))
-    .map((f) => f.replace(/\.ya?ml$/, ""))
-    .sort();
+  const names = (await entries(hubProfilesDir()))
+    .filter((f) => /\.ya?ml$/.test(f))
+    .map((f) => f.replace(/\.ya?ml$/, ""));
+  return [...new Set(names)].sort();
 }
 
 export async function loadMcpCatalog(): Promise<McpCatalog> {
-  if (!existsSync(hubMcpCatalogPath())) return McpCatalogSchema.parse({});
-  const raw = await readFile(hubMcpCatalogPath(), "utf8");
-  return McpCatalogSchema.parse(parseYaml(raw) ?? {});
-}
-
-export async function setActiveProfile(name: string): Promise<void> {
-  await ensureHubLayout();
-  const state = { activeProfile: name, updatedAt: new Date().toISOString() };
-  await writeFile(hubStatePath(), `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  const path = hubMcpCatalogPath();
+  checkParents(hubDir(), path);
+  return parseDocument(path, (await readText(path)) ?? "{}", McpCatalogSchema);
 }
 
 type MigrationSkills = Record<string, Partial<Record<HarnessId, boolean>>>;
+async function readMigrationState() {
+  return parseState(await readText(hubStatePath()));
+}
 
-async function readMigrationState(): Promise<{ activeProfile?: string; migratedSkills?: MigrationSkills }> {
-  if (!existsSync(hubStatePath())) return {};
-  return JSON.parse(await readFile(hubStatePath(), "utf8"));
+export function parseState(raw?: string): { activeProfile?: string; migratedSkills?: MigrationSkills } {
+  if (raw === undefined) return {};
+  try {
+    const state = JSON.parse(raw);
+    if (!state || typeof state !== "object" || Array.isArray(state) || state.version > 1) throw new Error();
+    if (state.activeProfile !== undefined) checkedName(state.activeProfile);
+    for (const name of Object.keys(state.migratedSkills ?? {})) checkedName(name);
+    return state;
+  } catch {
+    throw new Error(`Invalid state: ${hubStatePath()}`);
+  }
+}
+
+export async function setActiveProfile(name: string) {
+  const { migratedSkills, ...state } = await readMigrationState();
+  if (state.activeProfile === name) return;
+  await writeText(
+    hubStatePath(),
+    JSON.stringify(
+      {
+        ...state,
+        activeProfile: checkedName(name, "profile"),
+        updatedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ) + "\n",
+  );
 }
 
 export async function pendingMigrationSkills(): Promise<MigrationSkills> {
   const state = await readMigrationState();
-  return state.activeProfile ? {} : state.migratedSkills ?? {};
+  return state.activeProfile ? {} : (state.migratedSkills ?? {});
 }
 
-/** Until the first apply, keep the harness membership that moving files to
- * the library would otherwise erase. Repeated migrations add to this record. */
-export async function rememberMigrationSkills(live: ReadonlyMap<string, { flags: Partial<Record<HarnessId, boolean>> }>): Promise<void> {
+export async function rememberMigrationSkills(
+  live: ReadonlyMap<string, { flags: Partial<Record<HarnessId, boolean>> }>,
+) {
   if (!live.size) return;
   const state = await readMigrationState();
   if (state.activeProfile) return;
   const migratedSkills = state.migratedSkills ?? {};
   for (const [name, { flags }] of live) {
+    checkedName(name);
     migratedSkills[name] = { ...migratedSkills[name], ...flags };
   }
-  await writeFile(hubStatePath(), JSON.stringify({ ...state, migratedSkills }, null, 2) + "\n", "utf8");
+  await writeText(hubStatePath(), JSON.stringify({ ...state, migratedSkills }, null, 2) + "\n");
 }
 
-export async function getActiveProfile(): Promise<string | undefined> {
-  if (!existsSync(hubStatePath())) return undefined;
-  try {
-    const raw = await readFile(hubStatePath(), "utf8");
-    return (JSON.parse(raw) as { activeProfile?: string }).activeProfile;
-  } catch {
-    return undefined;
-  }
+export async function getActiveProfile() {
+  return (await readMigrationState()).activeProfile;
 }

@@ -5,7 +5,7 @@ export interface HarnessAdapter {
   /** True when the harness home looks installed on this machine. */
   isInstalled(): Promise<boolean>;
   listSkills(): Promise<SkillRef[]>;
-  listMcp(): Promise<McpRef[]>;
+  listMcp(project?: string): Promise<McpRef[]>;
   setSkill(
     name: string,
     enabled: boolean,
@@ -13,5 +13,5 @@ export interface HarnessAdapter {
     sourcePath?: string,
     vacated?: boolean,
   ): Promise<OpResult>;
-  setMcp(name: string, enabled: boolean, dryRun: boolean, catalogEntry?: McpServer): Promise<OpResult>;
+  setMcp(name: string, enabled: boolean, dryRun: boolean, catalogEntry?: McpServer, project?: string): Promise<OpResult>;
 }

@@ -1,8 +1,6 @@
-import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseTOML, getStaticTOMLValue, type AST } from "toml-eslint-parser";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { readText, writeText } from "../changes.ts";
 import { isSameNameEnvRef } from "../secrets.ts";
 import type { HarnessId, McpRef, McpServer, OpResult } from "../types.ts";
 
@@ -219,7 +217,11 @@ function serverEntries(ast: AST.TOMLProgram) {
 }
 
 export function readTomlMcpServers(text: string) {
-  return serverEntries(parseTOML(text));
+  try {
+    const servers = serverEntries(parseTOML(text));
+    if (typeof servers !== "object" || Array.isArray(servers)) throw new Error();
+    return servers;
+  } catch { throw new Error("Invalid Codex MCP TOML"); }
 }
 
 export function listTomlMcp(text: string, source: string): McpRef[] {
@@ -283,7 +285,7 @@ export async function setTomlMcp(opts: {
   const { harness, path, name, enabled, dryRun, catalogEntry } = opts;
   const base = { harness, kind: "mcp" as const, name };
   const action = enabled ? "enable" : "disable";
-  const text = existsSync(path) ? await readFile(path, "utf8") : "";
+  const text = await readText(path) ?? "";
   const ast = parseTOML(text);
   const current = serverEntries(ast)[name];
 
@@ -298,7 +300,7 @@ export async function setTomlMcp(opts: {
   const fields: Changes = new Map();
   if (current ? (current.enabled !== false) !== enabled : enabled)
     fields.set("enabled", enabled);
-  if (enabled && catalogEntry) {
+  if ((enabled || current) && catalogEntry) {
     const desired = tomlConnectionFields(catalogEntry);
     for (const [key, value] of Object.entries(desired)) {
       if (!isDeepStrictEqual(current?.[key], value)) fields.set(key, value);
@@ -312,7 +314,11 @@ export async function setTomlMcp(opts: {
   const changed = [...fields.keys()].filter((key) => key !== "enabled");
   const detail = current && changed.length ? `${path} (update ${changed.join(", ")})` : path;
   // Verify the generated document before reporting a plan or writing live settings.
-  parseTOML(next);
+  const checked = readTomlMcpServers(next)[name];
+  if (!checked || (checked.enabled !== false) !== enabled ||
+      [...fields].some(([key, v]) => !isDeepStrictEqual(checked[key], v))) {
+    throw new Error(`Cannot safely update MCP ${name} in ${path}`);
+  }
   if (dryRun)
     return {
       ...base,
@@ -320,7 +326,6 @@ export async function setTomlMcp(opts: {
       status: "planned",
       detail,
     };
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, next, "utf8");
+  await writeText(path, next);
   return { ...base, action, status: "ok", detail };
 }

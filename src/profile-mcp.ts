@@ -1,15 +1,13 @@
-import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { stringify as stringifyYaml } from "yaml";
+import { isDeepStrictEqual } from "node:util";
 import {
   HARNESSES,
   WorkspaceMcpCatalogSchema,
+  McpServerSchema,
   type HarnessId,
   type WorkspaceMcpCatalog,
   type WorkspaceMcpServer,
   type McpServer,
-  type Profile,
 } from "./types.ts";
 import { hubWorkspaceMcpPath } from "./paths.ts";
 import {
@@ -18,58 +16,90 @@ import {
   findMcpOwners,
   type McpOwners,
 } from "./ownership.ts";
-import { loadMcpCatalog, loadProfile, saveProfile } from "./config.ts";
+import {
+  destinationProfile,
+  targetFlags,
+  loadMcpCatalog,
+  loadProfile,
+  loadProfileIfExists,
+  parseDocument,
+  saveProfile,
+  validateWorkspace,
+} from "./config.ts";
+import { readText, writeText } from "./changes.ts";
+import { canSnapshotMcpServer } from "./secrets.ts";
+import { checkedName } from "./names.ts";
+import { checkSupport } from "./mcp-input.ts";
+import { copyFlags, type CopyOptions, type WorkspaceOp } from "./workspace.ts";
 
-export type McpCopyOp = {
-  action: string;
-  status: "ok" | "planned" | "skipped" | "error";
-  detail?: string;
-};
-
-function cloneMcpServer(server: WorkspaceMcpServer): WorkspaceMcpServer {
-  return server.preserveHarnessSettings ? { preserveHarnessSettings: true } : structuredClone(server);
-}
-
-function defaultMcpFlags(): Record<HarnessId, boolean> {
-  return {
-    cursor: true,
-    claude: false,
-    codex: true,
-    pi: true,
-    omp: true,
-    antigravity: true,
-  };
-}
-
-export async function loadWorkspaceMcpCatalog(
-  profileName: string,
-): Promise<WorkspaceMcpCatalog> {
+export async function loadWorkspaceMcpCatalog(profileName: string): Promise<WorkspaceMcpCatalog> {
+  validateWorkspace(profileName);
   const path = hubWorkspaceMcpPath(profileName);
-  if (!existsSync(path)) return WorkspaceMcpCatalogSchema.parse({ mcpServers: {} });
-  const raw = await readFile(path, "utf8");
-  return WorkspaceMcpCatalogSchema.parse(parseYaml(raw) ?? { mcpServers: {} });
+  return parseDocument(path, (await readText(path)) ?? "{}", WorkspaceMcpCatalogSchema);
 }
 
-export async function saveWorkspaceMcpCatalog(
-  profileName: string,
-  catalog: WorkspaceMcpCatalog,
-): Promise<string> {
+export async function saveWorkspaceMcpCatalog(profileName: string, catalog: WorkspaceMcpCatalog) {
   const path = hubWorkspaceMcpPath(profileName);
-  await mkdir(dirname(path), { recursive: true });
-  const parsed = WorkspaceMcpCatalogSchema.parse(catalog);
-  await writeFile(path, stringifyYaml(parsed), "utf8");
+  await loadWorkspaceMcpCatalog(profileName);
+  const parsed = WorkspaceMcpCatalogSchema.safeParse(catalog);
+  if (!parsed.success) throw new Error(`Invalid MCP catalog: ${path}`);
+  await writeText(path, stringifyYaml(parsed.data));
   return path;
 }
 
-/** Profile catalog wins; global hub catalog fills gaps (read-only fallback). */
-export async function resolveMcpCatalogForProfile(
-  profileName: string,
-): Promise<WorkspaceMcpCatalog> {
+export function resolveDefinition(
+  local: WorkspaceMcpServer | undefined,
+  id: HarnessId,
+  fallback?: McpServer,
+) {
+  if (!local) return fallback;
+  const { byHarness, preserveHarnessSettings, ...common } = local;
+  const override = byHarness?.[id];
+  if (override) return override;
+  if (preserveHarnessSettings) return { preserveHarnessSettings: true as const };
+  return common.command || common.url ? common : fallback;
+}
+
+export async function resolveMcpCatalogForProfile(profileName: string): Promise<WorkspaceMcpCatalog> {
   const local = await loadWorkspaceMcpCatalog(profileName);
   const global = await loadMcpCatalog();
-  return WorkspaceMcpCatalogSchema.parse({
-    mcpServers: { ...global.mcpServers, ...local.mcpServers },
-  });
+  return { mcpServers: { ...global.mcpServers, ...local.mcpServers } };
+}
+
+function requirePortable(name: string, server: McpServer) {
+  if (!canSnapshotMcpServer(name, server))
+    throw new Error(
+      `Cannot safely store MCP "${name}". Use environment references or keep credentials locally.`,
+    );
+}
+
+export async function installMcpBatch(
+  profileName: string,
+  servers: [string, McpServer][],
+  dryRun = false,
+  harness?: HarnessId,
+) {
+  const profile = await destinationProfile(profileName);
+  const catalog = await loadWorkspaceMcpCatalog(profileName);
+  const harnesses = await targetFlags(harness);
+  const owners = new Map<string, McpOwners>();
+  for (const [name, server] of servers) {
+    checkedName(name);
+    const parsed = McpServerSchema.safeParse(server);
+    if (!parsed.success) throw new Error(`Invalid MCP definition: ${name}`);
+    requirePortable(name, parsed.data);
+    for (const id of HARNESSES) if (harnesses[id]) checkSupport(name, parsed.data, id);
+    const found = await findMcpOwners(name);
+    assertMcpInstallAllowed(name, profileName, found);
+    owners.set(name, found);
+    catalog.mcpServers[name] = parsed.data;
+    profile.mcp[name] = harnesses;
+  }
+  if (!dryRun) {
+    await saveWorkspaceMcpCatalog(profileName, catalog);
+    await saveProfile(profile);
+  }
+  return { path: hubWorkspaceMcpPath(profileName), owners };
 }
 
 export async function installMcpToProfile(opts: {
@@ -77,205 +107,102 @@ export async function installMcpToProfile(opts: {
   name: string;
   server: McpServer;
   dryRun?: boolean;
-}): Promise<{ path: string; owners: McpOwners }> {
-  const owners = await findMcpOwners(opts.name);
-  assertMcpInstallAllowed(opts.name, opts.profileName, owners);
-  const path = hubWorkspaceMcpPath(opts.profileName);
-  if (opts.dryRun) {
-    return { path, owners };
-  }
-  const cat = await loadWorkspaceMcpCatalog(opts.profileName);
-  cat.mcpServers[opts.name] = opts.server;
-  await saveWorkspaceMcpCatalog(opts.profileName, cat);
-  return { path, owners };
+}) {
+  const batch = await installMcpBatch(opts.profileName, [[opts.name, opts.server]], opts.dryRun);
+  return { path: batch.path, owners: batch.owners.get(opts.name)! };
 }
 
-export async function removeMcpFromProfile(opts: {
-  profileName: string;
-  name: string;
-  dryRun?: boolean;
-}): Promise<{ removed: boolean; path: string }> {
+export async function removeMcpFromProfile(opts: { profileName: string; name: string; dryRun?: boolean }) {
+  checkedName(opts.name);
+  await loadProfile(opts.profileName);
   const path = hubWorkspaceMcpPath(opts.profileName);
   const cat = await loadWorkspaceMcpCatalog(opts.profileName);
-  if (!cat.mcpServers[opts.name]) {
-    return { removed: false, path };
+  if (!cat.mcpServers[opts.name]) return { removed: false, path };
+  if (!opts.dryRun) {
+    delete cat.mcpServers[opts.name];
+    await saveWorkspaceMcpCatalog(opts.profileName, cat);
   }
-  if (opts.dryRun) return { removed: true, path };
-  delete cat.mcpServers[opts.name];
-  await saveWorkspaceMcpCatalog(opts.profileName, cat);
   return { removed: true, path };
 }
 
-/** Copy a global-catalog MCP def into the profile workspace catalog. */
 export async function adoptMcpFromGlobal(opts: {
   profileName: string;
   name: string;
   dryRun?: boolean;
-}): Promise<{ path: string }> {
+  harness?: HarnessId;
+}) {
+  checkedName(opts.name);
+  const profile = await destinationProfile(opts.profileName);
   const owners = await findMcpOwners(opts.name);
   assertMcpAdoptAllowed(opts.name, opts.profileName, owners);
-  const global = await loadMcpCatalog();
-  const server = global.mcpServers[opts.name];
-  if (!server) throw new Error(`mcp "${opts.name}" missing from global catalog`);
-  const path = hubWorkspaceMcpPath(opts.profileName);
-  if (opts.dryRun) return { path };
+  const server = (await loadMcpCatalog()).mcpServers[opts.name]!;
   const cat = await loadWorkspaceMcpCatalog(opts.profileName);
-  cat.mcpServers[opts.name] = server;
-  await saveWorkspaceMcpCatalog(opts.profileName, cat);
-  return { path };
+  const harnesses = await targetFlags(opts.harness);
+  requirePortable(opts.name, server);
+  for (const id of HARNESSES) if (harnesses[id]) checkSupport(opts.name, server, id);
+  if (!opts.dryRun) {
+    cat.mcpServers[opts.name] = server;
+    profile.mcp[opts.name] = harnesses;
+    await saveWorkspaceMcpCatalog(opts.profileName, cat);
+    await saveProfile(profile);
+  }
+  return { path: hubWorkspaceMcpPath(opts.profileName) };
 }
 
-/** Names known to a profile: workspace catalog ∪ profile.mcp enable keys. */
-export async function listProfileMcpNames(
-  profileName: string,
-): Promise<string[]> {
+export async function listProfileMcpNames(profileName: string): Promise<string[]> {
   const local = await loadWorkspaceMcpCatalog(profileName);
-  const names = new Set(Object.keys(local.mcpServers));
-  try {
-    const profile = await loadProfile(profileName);
-    for (const n of Object.keys(profile.mcp)) names.add(n);
-  } catch {
-    // missing profile yaml — workspace keys only
-  }
-  return [...names].sort();
+  const profile = await loadProfileIfExists(profileName);
+  return [...new Set([...Object.keys(local.mcpServers), ...Object.keys(profile?.mcp ?? {})])].sort();
 }
 
-/**
- * Copy MCP server def(s) + enable flags from one profile into another.
- * Source kept. Resolves defs from source workspace, else global catalog.
- * Does not call install conflict checks (same as skill copy).
- */
-export async function copyMcpBetweenProfiles(opts: {
-  fromProfile: string;
-  toProfile: string;
-  names: string[];
-  dryRun?: boolean;
-}): Promise<{ ops: McpCopyOp[]; copied: string[]; skipped: string[] }> {
-  const dryRun = opts.dryRun ?? false;
-  const ops: McpCopyOp[] = [];
-  const copied: string[] = [];
-  const skipped: string[] = [];
-
-  if (opts.fromProfile === opts.toProfile) {
-    throw new Error("from and to profiles must differ");
-  }
-
-  const fromProfile = await loadProfile(opts.fromProfile);
-  let toProfile: Profile = await loadProfile(opts.toProfile).catch(
-    async () => {
-      const blank: Profile = {
-        name: opts.toProfile,
-        description: `workspace ${opts.toProfile}`,
-        skills: {},
-        mcp: {},
-      };
-      if (!dryRun) await saveProfile(blank);
-      return blank;
-    },
-  );
-
-  const fromLocal = await loadWorkspaceMcpCatalog(opts.fromProfile);
-  const resolved = await resolveMcpCatalogForProfile(opts.fromProfile);
-  let toLocal = await loadWorkspaceMcpCatalog(opts.toProfile);
-  let catalogDirty = false;
-  let profileDirty = false;
-
+export async function copyMcpBetweenProfiles(opts: CopyOptions) {
+  if (opts.fromProfile === opts.toProfile) throw new Error("from and to profiles must differ");
+  const source = opts.draft ?? (await loadProfile(opts.fromProfile));
+  const target = await destinationProfile(opts.toProfile);
+  const local = await loadWorkspaceMcpCatalog(opts.fromProfile);
+  const global = await loadMcpCatalog();
+  const dest = await loadWorkspaceMcpCatalog(opts.toProfile);
+  const copied: string[] = [],
+    skipped: string[] = [];
+  const ops: WorkspaceOp[] = [];
   for (const name of opts.names) {
-    const inFromWorkspace = Boolean(fromLocal.mcpServers[name]);
-    const inFromProfile = Boolean(fromProfile.mcp[name]);
-    if (!inFromWorkspace && !inFromProfile) {
-      ops.push({
-        action: "mcp-copy",
-        status: "skipped",
-        detail: `${name} not in profile ${opts.fromProfile}`,
-      });
-      skipped.push(name);
-      continue;
-    }
-
-    const server = fromLocal.mcpServers[name] ?? resolved.mcpServers[name];
+    checkedName(name);
+    const server = local.mcpServers[name] ?? (source.mcp[name] && global.mcpServers[name]);
     if (!server) {
+      skipped.push(name);
       ops.push({
         action: "mcp-copy",
         status: "skipped",
-        detail: `${name} has no server def (workspace or global catalog)`,
+        detail: `${name} has no definition in ${opts.fromProfile}`,
       });
-      skipped.push(name);
       continue;
     }
-
-    const alreadyInTarget = Boolean(toLocal.mcpServers[name]);
-    if (alreadyInTarget) {
-      ops.push({
-        action: "mcp-copy",
-        status: "ok",
-        detail: `${name} already in ${opts.toProfile}`,
-      });
-      skipped.push(name);
-      if (!dryRun && !toProfile.mcp[name] && fromProfile.mcp[name]) {
-        toProfile = {
-          ...toProfile,
-          mcp: {
-            ...toProfile.mcp,
-            [name]: { ...fromProfile.mcp[name]! },
-          },
-        };
-        profileDirty = true;
-      }
-      continue;
-    }
-
-    if (dryRun) {
-      ops.push({
-        action: "mcp-copy",
-        status: "planned",
-        detail: `would copy ${name} ${opts.fromProfile} → ${opts.toProfile}`,
-      });
-      copied.push(name);
-      continue;
-    }
-
-    toLocal = {
-      ...toLocal,
-      mcpServers: {
-        ...toLocal.mcpServers,
-        [name]: cloneMcpServer(server),
-      },
-    };
-    catalogDirty = true;
-
-    const flags = fromProfile.mcp[name] ?? defaultMcpFlags();
-    // ensure all harness keys present
-    const full: Record<HarnessId, boolean> = { ...defaultMcpFlags() };
+    const flags = copyFlags(source.mcp[name], target.mcp[name], opts.harnesses);
+    const { byHarness, preserveHarnessSettings, ...common } = server;
+    if (common.command || common.url) requirePortable(name, common);
+    for (const def of Object.values(byHarness ?? {}))
+      if (!("preserveHarnessSettings" in def)) requirePortable(name, def);
+    const existing = dest.mcpServers[name];
+    if (existing && !isDeepStrictEqual(existing, server))
+      throw new Error(`MCP conflict: ${name} in ${opts.toProfile}`);
     for (const id of HARNESSES) {
-      if (flags[id] !== undefined) full[id] = Boolean(flags[id]);
+      const def = resolveDefinition(server, id, global.mcpServers[name]);
+      if (flags[id] && def && !("preserveHarnessSettings" in def)) checkSupport(name, def, id);
     }
-    toProfile = {
-      ...toProfile,
-      mcp: { ...toProfile.mcp, [name]: full },
-    };
-    profileDirty = true;
+    dest.mcpServers[name] = structuredClone(server);
+    target.mcp[name] = flags;
     copied.push(name);
     ops.push({
       action: "mcp-copy",
-      status: "ok",
+      status: opts.dryRun ? "planned" : "ok",
       detail: `${name} → workspace ${opts.toProfile}`,
     });
   }
-
-  if (!dryRun) {
-    if (catalogDirty) await saveWorkspaceMcpCatalog(opts.toProfile, toLocal);
-    if (profileDirty) await saveProfile(toProfile);
+  if (!opts.dryRun && copied.length) {
+    await saveWorkspaceMcpCatalog(opts.toProfile, dest);
+    await saveProfile(target);
   }
-
   return { ops, copied, skipped };
 }
 
-export function formatMcpCopyOps(ops: McpCopyOp[]): string {
-  return ops
-    .map((op) => {
-      const pad = op.status.padEnd(8);
-      return `${pad} ${op.action} — ${op.detail ?? ""}`;
-    })
-    .join("\n");
-}
+export { formatWorkspaceOps as formatMcpCopyOps } from "./workspace.ts";

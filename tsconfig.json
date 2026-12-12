@@ -11,11 +11,11 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": false,
     "types": ["bun-types"],
-    "rootDir": "src",
+    "rootDir": ".",
     "baseUrl": ".",
     "paths": {
       "@/*": ["src/*"]
     }
   },
-  "include": ["src/**/*"]
+  "include": ["src/**/*", "tests/**/*.ts"]
 }
