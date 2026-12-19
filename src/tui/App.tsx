@@ -10,6 +10,7 @@ import {
   Editor,
   MergeConflict,
   help,
+  projectOnlyMcpBlockers,
   reviewRestore,
   type EditorOptions,
   type Review,
@@ -67,7 +68,11 @@ export async function runInk(options: EditorOptions) {
 export function App(options: EditorOptions) {
   const { exit } = useApp();
   const { stdout } = useStdout();
-  const [editor] = useState(() => new Editor(options));
+  const [editor] = useState(() => {
+    const e = new Editor(options);
+    e.verbose = false;
+    return e;
+  });
   const [actions] = useState(() => new Actions(editor));
   const [, refresh] = useReducer((n) => n + 1, 0);
   const [mode, setMode] = useState<Mode>("matrix");
@@ -235,7 +240,9 @@ export function App(options: EditorOptions) {
       setFlash(
         review.restore
           ? "Blocked · resolve the listed dependencies, then reopen History"
-          : "Blocked · resolve below or Esc to edit, z to exclude a resource",
+          : projectOnlyMcpBlockers(review).length
+            ? "Blocked · o scope, e skip project-only MCPs, or k keep local"
+            : "Blocked · resolve below (o scope, i/k/x ext, s/l shared) or Esc to edit",
       );
       return;
     }
@@ -433,13 +440,39 @@ export function App(options: EditorOptions) {
       }
       if (mode === "changes") {
         if (key.return) return confirm();
-        if (
-          !review?.restore &&
-          (!review?.refresh || review.previous) &&
-          ["i", "k", "x", "s", "l"].includes(input)
-        ) {
-          if (input === "s" || input === "l") editor.shared = input === "s" ? "import" : "keep";
-          else editor.external = input === "i" ? "import" : input === "x" ? "strict" : "keep";
+        const policyEditable = !review?.restore && (!review?.refresh || review.previous);
+        if (policyEditable && input === "o" && !review?.refresh) {
+          if (editor.availableScopes().length <= 1) {
+            setFlash("Only full scope available");
+            return;
+          }
+          editor.cycleScope();
+          prepare();
+          return;
+        }
+        if (policyEditable && input === "e" && !review?.refresh && review) {
+          const added = editor.excludeProjectOnlyMcp(review);
+          if (!added) {
+            setFlash("No project-only MCP blockers");
+            return;
+          }
+          prepare();
+          return;
+        }
+        if (input === "v" && review?.plan && !review.refresh) {
+          setReview(editor.toggleVerbose(review));
+          setScroll(0);
+          refresh();
+          return;
+        }
+        if (policyEditable && ["i", "k", "x", "s", "l"].includes(input)) {
+          if (input === "s" || input === "l") {
+            if (review?.scope && review.scope !== "full" && !review.previous) {
+              setFlash("Shared policy applies in full scope · press o to switch");
+              return;
+            }
+            editor.shared = input === "s" ? "import" : "keep";
+          } else editor.external = input === "i" ? "import" : input === "x" ? "strict" : "keep";
           if (review?.previous) run(async () => showReview(await editor.rebuild(review)), "action");
           else prepare();
           return;
@@ -613,14 +646,26 @@ export function App(options: EditorOptions) {
     );
   }
   if (!onMatrix) {
-    const hints: Record<string, string> = {
-      history: "↑↓ select  Enter details  u review rollback  Esc back",
-      details: "u review rollback  ↑↓ scroll  Esc History",
-      changes: review?.restore
+    const changesHints =
+      review?.restore
         ? "Enter restore  ↑↓ scroll  Esc cancel"
         : review?.refresh && !review.previous
           ? "Enter confirm  ↑↓ scroll  Esc cancel"
-          : "Enter confirm  i import  k keep  x strict  s/l shared import/keep  Esc back",
+          : [
+              "Enter confirm",
+              !review?.refresh && editor.availableScopes().length > 1 ? "o scope" : null,
+              !review?.refresh && projectOnlyMcpBlockers(review).length ? "e skip MCP" : null,
+              "i/k/x ext",
+              !review?.scope || review.scope === "full" || review.previous ? "s/l shared" : null,
+              review?.plan && !review.refresh ? "v warnings" : null,
+              "Esc back",
+            ]
+              .filter(Boolean)
+              .join("  ");
+    const hints: Record<string, string> = {
+      history: "↑↓ select  Enter details  u review rollback  Esc back",
+      details: "u review rollback  ↑↓ scroll  Esc History",
+      changes: changesHints,
       report: "Enter matrix  H History  u review rollback  ↑↓ scroll",
       conflict: "m use draft  l keep disk changes  Esc back",
       quit: "w save current  a save all and exit  d discard  Esc return",
@@ -639,6 +684,17 @@ export function App(options: EditorOptions) {
       mode === "changes" && review?.files.blockers.length
         ? ` · BLOCKED (${review.files.blockers.length})`
         : "";
+    const policyTags =
+      mode === "changes" && review && !review.restore && !review.refresh
+        ? [
+            review.scope ? `scope: ${review.scope}` : null,
+            review.external ? `ext: ${review.external}` : null,
+            review.scope === "full" && review.shared ? `shared: ${review.shared}` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : "";
+    const scopeTag = policyTags ? ` · ${policyTags}` : "";
     const body =
       mode === "history"
         ? operations
@@ -657,7 +713,8 @@ export function App(options: EditorOptions) {
         </Text>
         <Text color={banner ? "yellow" : "cyan"} bold wrap="truncate-end">
           {label}
-          {banner} {panelStart + 1}/{mode === "history" ? operations.length : panel.length}
+          {banner}
+          {scopeTag} {panelStart + 1}/{mode === "history" ? operations.length : panel.length}
         </Text>
         <Box height={panelPage} flexDirection="column">
           {(body.length ? body : ["No operations yet"]).map((line, i) => (

@@ -6,7 +6,14 @@ import { StalePlan } from "../changes.ts";
 import { rowKey } from "../alignment.ts";
 import { Actions, shortcuts } from "./actions.ts";
 import { operationDetails, findOperation, history, operationTitle, type Operation } from "../history.ts";
-import { Editor, MergeConflict, reviewRestore, type EditorOptions, type Review } from "./editor.ts";
+import {
+  Editor,
+  MergeConflict,
+  projectOnlyMcpBlockers,
+  reviewRestore,
+  type EditorOptions,
+  type Review,
+} from "./editor.ts";
 import {
   cycleMainTab,
   effectiveFlag,
@@ -50,10 +57,33 @@ export async function runNumberedMenu(options: EditorOptions) {
         print("Unsaved drafts · w save current · all save and quit · discard quit · q return");
       else if (review) {
         print(review.lines.join("\n"));
+        const policyStatus =
+          !review.restore && !review.refresh
+            ? [
+                review.scope ? `scope: ${review.scope}` : null,
+                review.external ? `ext: ${review.external}` : null,
+                review.scope === "full" && review.shared ? `shared: ${review.shared}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : "";
+        if (policyStatus) print(policyStatus);
         print(
           (review.refresh && !review.previous) || review.restore
             ? "a/Enter confirm · q cancel"
-            : "a/Enter confirm · q cancel · i import skills · k keep local · x strict · s/l import/keep shared",
+            : [
+                "a/Enter confirm",
+                "q cancel",
+                !review.refresh && editor.availableScopes().length > 1 ? "o scope" : null,
+                !review.refresh && projectOnlyMcpBlockers(review).length ? "e skip MCP" : null,
+                "i import · k keep · x strict",
+                !review.scope || review.scope === "full" || review.previous
+                  ? "s/l import/keep shared"
+                  : null,
+                review.plan && !review.refresh ? "v warnings" : null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
         );
       } else if (inActions) {
         print(actions.page.title);
@@ -138,13 +168,29 @@ export async function runNumberedMenu(options: EditorOptions) {
               review = undefined;
               review = await editor.rebuild(current);
             }
+          } else if (line === "o" && !review.restore && !review.refresh) {
+            if (editor.availableScopes().length <= 1) print("Only full scope available");
+            else {
+              editor.cycleScope();
+              review = await editor.rebuild(review);
+            }
+          } else if (line === "e" && !review.restore && !review.refresh) {
+            if (!editor.excludeProjectOnlyMcp(review)) print("No project-only MCP blockers");
+            else review = await editor.rebuild(review);
+          } else if (line === "v" && review.plan && !review.refresh) {
+            review = editor.toggleVerbose(review);
           } else if (
             !review.restore &&
             (!review.refresh || review.previous) &&
             ["i", "k", "x", "s", "l"].includes(line)
           ) {
-            if (line === "s" || line === "l") editor.shared = line === "s" ? "import" : "keep";
-            else editor.external = line === "i" ? "import" : line === "x" ? "strict" : "keep";
+            if (line === "s" || line === "l") {
+              if (review.scope && review.scope !== "full" && !review.previous) {
+                print("Shared policy applies in full scope · enter o to switch");
+                continue;
+              }
+              editor.shared = line === "s" ? "import" : "keep";
+            } else editor.external = line === "i" ? "import" : line === "x" ? "strict" : "keep";
             review = await editor.rebuild(review);
           }
           continue;

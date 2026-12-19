@@ -97,16 +97,76 @@ export function mergeDraft(state: ViewState, disk?: Profile, resolution?: Resolu
   return next;
 }
 
+export type ApplyScope = "staged" | "harness" | "full";
+
 export type Review = {
   files: ChangeSet;
   plan?: ApplyPlan;
   restore?: Operation;
   lines: string[];
+  saved?: string[];
+  scope?: ApplyScope;
+  external?: ApplyOptions["external"];
+  shared?: ApplyOptions["shared"];
   /** Rebuild exactly this action if the disk changes during confirmation. */
   refresh?: () => Promise<Review>;
   openAfter?: string;
   previous?: boolean;
 };
+
+function isInfoWarning(warning: string): boolean {
+  return (
+    warning.includes(" client unverified") ||
+    warning.startsWith("Keeping local MCP ") ||
+    warning.startsWith("Keeping external link ") ||
+    warning.startsWith("Keeping local package ") ||
+    warning.startsWith("Keeping local settings ")
+  );
+}
+
+export function projectOnlyMcpBlockers(review?: Review): string[] {
+  if (!review?.plan) return [];
+  const names = new Set<string>();
+  for (const r of review.plan.results) {
+    if (
+      r.kind === "mcp" &&
+      r.status === "skipped" &&
+      r.detail?.startsWith("Cannot disable globally.")
+    )
+      names.add(r.name);
+  }
+  return [...names].sort();
+}
+
+export function formatReviewLines(review: Review, verbose = true): string[] {
+  const plan = review.plan;
+  if (!plan) return review.lines;
+  const { files, results, targets, profile } = plan;
+  const header = `Changes · ${profile.name} · ${targets.join(", ")}`;
+  const shown = new Set(results.flatMap((r) => (r.paths ?? []).filter((p) => r.detail?.includes(p))));
+  const additional = files.changes.filter((change) => !shown.has(change.path)).map(describeStep);
+  if (verbose) {
+    return [
+      header,
+      ...(review.saved ?? []),
+      ...formatResults(results).split("\n"),
+      ...additional,
+      ...files.warnings.map((w) => "? " + w),
+      ...files.blockers.map((b) => "! " + b),
+    ];
+  }
+  const warnings = files.warnings.filter((w) => !isInfoWarning(w));
+  const hidden = files.warnings.length - warnings.length;
+  return [
+    header,
+    ...(review.saved ?? []),
+    ...files.blockers.map((b) => "! " + b),
+    ...formatResults(results).split("\n"),
+    ...additional,
+    ...warnings.map((w) => "? " + w),
+    ...(hidden ? [`? ${hidden} info warning${hidden === 1 ? "" : "s"} hidden (v to show)`] : []),
+  ];
+}
 
 export function reviewRestore(op: Operation): Review {
   const files = planRestore(op);
@@ -129,6 +189,8 @@ export class Editor {
   private simulation = new ChangeSet("dry-run");
   external?: ApplyOptions["external"];
   shared?: ApplyOptions["shared"];
+  scope?: ApplyScope;
+  verbose = true;
   excluded = new Set<string>();
   lastOperation?: Operation;
   inbox: InboxEntry[];
@@ -192,7 +254,59 @@ export class Editor {
   private resetPolicy() {
     this.external = undefined;
     this.shared = undefined;
+    this.scope = undefined;
     this.excluded.clear();
+  }
+  stagedOnly(): NonNullable<ApplyOptions["only"]> | undefined {
+    const patch = stagedToProfileMaps(this.state);
+    if (Object.keys(patch.plugins).length) return undefined;
+    const only: NonNullable<ApplyOptions["only"]> = [];
+    for (const [kind, bucket] of [
+      ["skill", patch.skills],
+      ["mcp", patch.mcp],
+    ] as const) {
+      for (const [name, flags] of Object.entries(bucket)) {
+        const ids = HARNESSES.filter((id) => flags[id] !== undefined);
+        if (ids.length) only.push({ kind, name, ids });
+      }
+    }
+    return only.length ? only : undefined;
+  }
+  availableScopes(): ApplyScope[] {
+    const scopes: ApplyScope[] = [];
+    if (this.stagedOnly()) scopes.push("staged");
+    if (this.state.harnessTab !== "all" && this.state.harnessEnabled[this.state.harnessTab])
+      scopes.push("harness");
+    scopes.push("full");
+    return scopes;
+  }
+  effectiveScope(): ApplyScope {
+    const scopes = this.availableScopes();
+    if (this.scope && scopes.includes(this.scope)) return this.scope;
+    return scopes.includes("staged") ? "staged" : "full";
+  }
+  cycleScope(): ApplyScope {
+    const scopes = this.availableScopes();
+    const current = this.effectiveScope();
+    const next = scopes[(scopes.indexOf(current) + 1) % scopes.length]!;
+    this.scope = next;
+    return next;
+  }
+  excludeProjectOnlyMcp(review: Review): number {
+    let added = 0;
+    for (const name of projectOnlyMcpBlockers(review)) {
+      const key = "mcp/" + name;
+      if (!this.excluded.has(key)) {
+        this.excluded.add(key);
+        added++;
+      }
+    }
+    return added;
+  }
+  toggleVerbose(review: Review): Review {
+    this.verbose = !this.verbose;
+    if (!review.plan || review.refresh) return review;
+    return { ...review, lines: formatReviewLines(review, this.verbose) };
   }
   get incoming() {
     return this.inbox.filter((entry) => !entry.decision);
@@ -395,22 +509,40 @@ export class Editor {
       this.prepareSave(files, resolution),
     );
     const saved = [...files.descriptions];
+    const scope = this.effectiveScope();
+    const only = scope === "staged" ? this.stagedOnly() : undefined;
+    const harness =
+      scope === "harness" && this.state.harnessTab !== "all" ? this.state.harnessTab : undefined;
     if (this.excluded.size && writesProfile)
       files.warnings.push("Draft flags will still be saved in the profile, including excluded rows.");
+    if (scope === "staged" && only)
+      files.warnings.push(
+        `Scoped to ${this.state.staged.size} staged cell${this.state.staged.size === 1 ? "" : "s"}. Unstaged resources and active profile unchanged.`,
+      );
     const plan = await planApply(
       {
         profile,
         harnesses,
+        only,
+        harness,
         external: this.external,
-        shared: this.shared,
+        shared: only || harness ? undefined : this.shared,
         project: this.options.project,
         exclude: [...this.excluded],
       },
       files,
     );
-    const lines = formatPlan(plan).split("\n");
-    lines.splice(1, 0, ...saved);
-    return { files, plan, lines };
+    const review: Review = {
+      files,
+      plan,
+      saved,
+      scope,
+      external: this.external,
+      shared: only || harness ? undefined : this.shared,
+      lines: [],
+    };
+    review.lines = formatReviewLines(review, this.verbose);
+    return review;
   }
   async action(
     label: string,
