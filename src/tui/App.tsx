@@ -9,6 +9,8 @@ import { Actions, shortcuts } from "./actions.ts";
 import {
   Editor,
   MergeConflict,
+  blockerHint,
+  hasResolvableBlockers,
   help,
   projectOnlyMcpBlockers,
   reviewRestore,
@@ -238,11 +240,10 @@ export function App(options: EditorOptions) {
     if (!review) return;
     if (review.files.blockers.length) {
       setFlash(
-        review.restore
-          ? "Blocked · resolve the listed dependencies, then reopen History"
-          : projectOnlyMcpBlockers(review).length
-            ? "Blocked · o scope, e skip project-only MCPs, or k keep local"
-            : "Blocked · resolve below (o scope, i/k/x ext, s/l shared) or Esc to edit",
+        blockerHint(review, {
+          canScope: !review.refresh && editor.availableScopes().length > 1,
+          canSave: !review.refresh && editor.dirty,
+        }),
       );
       return;
     }
@@ -441,6 +442,27 @@ export function App(options: EditorOptions) {
       if (mode === "changes") {
         if (key.return) return confirm();
         const policyEditable = !review?.restore && (!review?.refresh || review.previous);
+        if (input === "w" && !review?.restore && !review?.refresh) {
+          if (!editor.dirty) {
+            setFlash("Nothing staged to save");
+            return;
+          }
+          run(async () => {
+            const message = await editor.save();
+            back();
+            setFlash(message + " (clients unchanged)");
+          });
+          return;
+        }
+        if (policyEditable && input === "f" && review) {
+          if (!editor.resolveSafely(review)) {
+            setFlash("No policy blockers to resolve automatically");
+            return;
+          }
+          if (review.previous) run(async () => showReview(await editor.rebuild(review)), "action");
+          else prepare();
+          return;
+        }
         if (policyEditable && input === "o" && !review?.refresh) {
           if (editor.availableScopes().length <= 1) {
             setFlash("Only full scope available");
@@ -450,16 +472,17 @@ export function App(options: EditorOptions) {
           prepare();
           return;
         }
-        if (policyEditable && input === "e" && !review?.refresh && review) {
+        if (policyEditable && input === "e" && review) {
           const added = editor.excludeProjectOnlyMcp(review);
           if (!added) {
             setFlash("No project-only MCP blockers");
             return;
           }
-          prepare();
+          if (review.previous) run(async () => showReview(await editor.rebuild(review)), "action");
+          else prepare();
           return;
         }
-        if (input === "v" && review?.plan && !review.refresh) {
+        if (input === "v" && review?.plan && (!review.refresh || review.previous)) {
           setReview(editor.toggleVerbose(review));
           setScroll(0);
           refresh();
@@ -646,18 +669,21 @@ export function App(options: EditorOptions) {
     );
   }
   if (!onMatrix) {
+    const canResolve = hasResolvableBlockers(review);
+    const blocked = !!review?.files.blockers.length;
     const changesHints =
       review?.restore
         ? "Enter restore  ↑↓ scroll  Esc cancel"
         : review?.refresh && !review.previous
           ? "Enter confirm  ↑↓ scroll  Esc cancel"
           : [
-              "Enter confirm",
+              blocked && canResolve ? "f resolve safely" : "Enter apply",
+              !review?.refresh && editor.dirty ? "w save draft" : null,
               !review?.refresh && editor.availableScopes().length > 1 ? "o scope" : null,
-              !review?.refresh && projectOnlyMcpBlockers(review).length ? "e skip MCP" : null,
-              "i/k/x ext",
-              !review?.scope || review.scope === "full" || review.previous ? "s/l shared" : null,
-              review?.plan && !review.refresh ? "v warnings" : null,
+              projectOnlyMcpBlockers(review).length ? "e skip MCP" : null,
+              "k/i/x local",
+              !review?.scope || review.scope === "full" || review.previous ? "l/s shared" : null,
+              review?.plan && (!review.refresh || review.previous) ? "v details" : null,
               "Esc back",
             ]
               .filter(Boolean)
@@ -685,11 +711,13 @@ export function App(options: EditorOptions) {
         ? ` · BLOCKED (${review.files.blockers.length})`
         : "";
     const policyTags =
-      mode === "changes" && review && !review.restore && !review.refresh
+      mode === "changes" && review && !review.restore && (!review.refresh || review.previous)
         ? [
             review.scope ? `scope: ${review.scope}` : null,
-            review.external ? `ext: ${review.external}` : null,
-            review.scope === "full" && review.shared ? `shared: ${review.shared}` : null,
+            review.external ? `local: ${review.external}` : null,
+            (review.scope === "full" || review.previous) && review.shared
+              ? `shared: ${review.shared}`
+              : null,
           ]
             .filter(Boolean)
             .join(" · ")
@@ -721,7 +749,15 @@ export function App(options: EditorOptions) {
             <Text
               key={i}
               inverse={mode === "history" && opIndex === panelStart + i}
-              color={line.startsWith("!") ? "yellow" : undefined}
+              color={
+                line.startsWith("!")
+                  ? "yellow"
+                  : line.startsWith("→")
+                    ? "cyan"
+                    : line.startsWith("?")
+                      ? "gray"
+                      : undefined
+              }
               wrap="truncate-end"
             >
               {fit(line, width)}
@@ -746,9 +782,7 @@ export function App(options: EditorOptions) {
         ? `New profile · ${newName}█`
         : mode === "search"
           ? `Search /${s.query}█`
-          : "Enter Changes  a actions  I Inbox " +
-            editor.incoming.length +
-            "  + install  S align  ? help  q quit";
+          : `Enter Changes${editor.dirty ? "  w save" : ""}  a actions  I Inbox ${editor.incoming.length}  + install  S align  ? help  q quit`;
   const range = `${count ? cursor + 1 : 0}/${count}`;
   return (
     <Box width={width} height={height} flexDirection="column">

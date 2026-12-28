@@ -14,6 +14,19 @@ export function isEnvRef(value: string): boolean {
   return /^\$(?:[A-Za-z_]\w*|\{(?:env:)?[A-Za-z_]\w*\})$/.test(value.trim());
 }
 
+/** Extract the variable name from a Bearer env reference such as
+ * "Bearer $TOKEN", "Bearer ${TOKEN}", or "Bearer ${env:TOKEN}". */
+export function bearerEnvVar(value: string): string | undefined {
+  const m = value
+    .trim()
+    .match(/^Bearer\s+\$(?:([A-Za-z_]\w*)|\{(?:env:)?([A-Za-z_]\w*)\})$/i);
+  return m?.[1] ?? m?.[2];
+}
+
+export function isHeaderEnvRef(value: string): boolean {
+  return isEnvRef(value) || !!bearerEnvVar(value);
+}
+
 /** True when an env entry only points back to the same-named process variable
  * (e.g. TOKEN: "$TOKEN", TOKEN: "${TOKEN}", TOKEN: "${env:TOKEN}"). */
 export function isSameNameEnvRef(name: string, value: string): boolean {
@@ -185,7 +198,7 @@ export function scrubMcpServer(
   if (server.headers) {
     const headers: Record<string, string> = {};
     for (const [k, v] of Object.entries(server.headers)) {
-      if (isEnvRef(v)) {
+      if (isHeaderEnvRef(v)) {
         headers[k] = v;
         continue;
       }

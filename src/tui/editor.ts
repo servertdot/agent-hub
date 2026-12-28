@@ -18,7 +18,9 @@ import {
   asExecuted,
   formatPlan,
   formatResults,
+  isNoopResult,
   planApply,
+  summarizeResults,
   type ApplyOptions,
   type ApplyPlan,
 } from "../apply.ts";
@@ -104,23 +106,177 @@ export type Review = {
   plan?: ApplyPlan;
   restore?: Operation;
   lines: string[];
+  title?: string;
   saved?: string[];
   scope?: ApplyScope;
   external?: ApplyOptions["external"];
   shared?: ApplyOptions["shared"];
+  keepProjectMcp?: boolean;
+  canSave?: boolean;
   /** Rebuild exactly this action if the disk changes during confirmation. */
   refresh?: () => Promise<Review>;
   openAfter?: string;
   previous?: boolean;
 };
 
-function isInfoWarning(warning: string): boolean {
+const SHARED_BLOCKER = "Choose --shared import or keep.";
+const EXTERNAL_BLOCKER = "Choose --external import, keep or strict for unmanaged resources.";
+const CREDENTIAL_RE =
+  /^Cannot safely replace local-only settings or credentials for ([^/]+)\/(.+?)\. Use --external keep or environment references\.$/;
+const PROJECT_MCP_RE = /^(cursor|claude)\/mcp\/(.+?) · Cannot disable globally\./;
+const SYNC_CONFLICT_RE = /^workspace\/skill\/(.+?) · sync-external: (?:conflict|conflicting packages)/;
+const KEPT_PROJECT_MCP_RE = /^Keeping project-only MCP (cursor|claude)\/(.+?) \(use --project to disable\)$/;
+
+export type BlockerSummary = {
+  shared: boolean;
+  external: boolean;
+  credentials: Map<string, string[]>;
+  projectMcp: Array<{ harness: string; name: string }>;
+  skillConflicts: string[];
+  other: string[];
+};
+
+export function classifyBlockers(blockers: string[]): BlockerSummary {
+  const summary: BlockerSummary = {
+    shared: false,
+    external: false,
+    credentials: new Map(),
+    projectMcp: [],
+    skillConflicts: [],
+    other: [],
+  };
+  for (const b of blockers) {
+    if (b === SHARED_BLOCKER) {
+      summary.shared = true;
+      continue;
+    }
+    if (b === EXTERNAL_BLOCKER) {
+      summary.external = true;
+      continue;
+    }
+    const cred = b.match(CREDENTIAL_RE);
+    if (cred) {
+      const [, harness, name] = cred;
+      const list = summary.credentials.get(name!) ?? [];
+      list.push(harness!);
+      summary.credentials.set(name!, list);
+      continue;
+    }
+    const pmcp = b.match(PROJECT_MCP_RE);
+    if (pmcp) {
+      summary.projectMcp.push({ harness: pmcp[1]!, name: pmcp[2]! });
+      continue;
+    }
+    const conflict = b.match(SYNC_CONFLICT_RE);
+    if (conflict) {
+      summary.skillConflicts.push(conflict[1]!);
+      continue;
+    }
+    summary.other.push(b);
+  }
+  return summary;
+}
+
+export function hasResolvableBlockers(review?: Review): boolean {
+  if (!review || review.restore || (review.refresh && !review.previous)) return false;
+  const s = classifyBlockers(review.files.blockers);
+  if (s.shared || s.external || s.credentials.size > 0 || s.projectMcp.length > 0) return true;
+  if (s.skillConflicts.length > 0 && (review.external !== "keep" || review.shared === "import"))
+    return true;
+  return false;
+}
+
+export function blockerHint(
+  review: Review,
+  opts: { canScope: boolean; canSave: boolean },
+): string {
+  if (review.restore) return "Blocked · resolve the listed dependencies, then reopen History";
+  const s = classifyBlockers(review.files.blockers);
+  const parts: string[] = [];
+  const resolvable = hasResolvableBlockers(review);
+  const onlyProjectMcp =
+    s.projectMcp.length > 0 &&
+    !s.shared &&
+    !s.external &&
+    s.credentials.size === 0 &&
+    s.skillConflicts.length === 0;
+  if (onlyProjectMcp) parts.push("e to skip project-only MCPs");
+  else if (resolvable) parts.push("f to resolve safely");
+  if (opts.canScope && review.scope === "full" && !review.refresh) parts.push("o for staged only");
+  if (opts.canSave && !review.refresh) parts.push("w to save draft only");
+  if (!parts.length) return "Blocked · inspect above or press Esc to go back";
+  return `Blocked · press ${parts.join(", or ")}`;
+}
+
+function listPreview(items: string[], max = 4): string {
+  const unique = [...new Set(items)];
+  if (unique.length <= max) return unique.join(", ");
+  return `${unique.slice(0, max).join(", ")}, +${unique.length - max} more`;
+}
+
+function formatCompactBlockers(review: Review): { lines: string[]; hideProjectMcp: boolean; hideSkillConflicts: boolean } {
+  const s = classifyBlockers(review.files.blockers);
+  const lines: string[] = [];
+  let resolvableGroups = 0;
+  if (s.shared) {
+    resolvableGroups++;
+    lines.push("! Shared skills (~/.agents/skills): press l (keep) or s (import)");
+  }
+  if (s.external) {
+    resolvableGroups++;
+    lines.push("! Unmanaged local resources: press k (keep), i (import), or x (strict)");
+  }
+  if (s.credentials.size > 0) {
+    resolvableGroups++;
+    const total = [...s.credentials.values()].reduce((sum, list) => sum + list.length, 0);
+    const desc = [...s.credentials.entries()].map(([name, ids]) =>
+      ids.length > 1 ? `${name} (${ids.length} clients)` : `${name} (${ids[0]})`,
+    );
+    lines.push(`! Local-only MCP credentials protected (${total}): ${listPreview(desc)} · k keep local`);
+  }
+  if (s.skillConflicts.length > 0) {
+    if (review.external !== "keep" || review.shared === "import") resolvableGroups++;
+    lines.push(
+      `! External skill conflict (${s.skillConflicts.length}): ${listPreview(s.skillConflicts)} · k keep local or review in Inbox (I)`,
+    );
+  }
+  if (s.projectMcp.length > 0) {
+    resolvableGroups++;
+    const clients = [...new Set(s.projectMcp.map((m) => m.harness))].join("/");
+    lines.push(
+      `! Cannot disable globally in ${clients} (${s.projectMcp.length}): ${listPreview(s.projectMcp.map((m) => m.name))} · e skip for apply`,
+    );
+  }
+  for (const b of s.other) lines.push("! " + b);
+  if (resolvableGroups > 0) {
+    const saveNote = review.canSave && !review.refresh ? ", or w to save draft only" : "";
+    const action =
+      resolvableGroups > 1
+        ? "f to resolve all safely (keep local/shared & skip project-only MCPs)"
+        : s.projectMcp.length > 0
+          ? "e to skip project-only MCPs for this apply"
+          : s.shared
+            ? "l to keep shared skills"
+            : "k to keep local resources";
+    lines.push(`→ Press ${action}${saveNote}`);
+  } else if (s.other.length > 0 && review.canSave && !review.refresh) {
+    lines.push("→ Press w to save draft only, or Esc to go back");
+  }
+  return {
+    lines,
+    hideProjectMcp: s.projectMcp.length > 0,
+    hideSkillConflicts: s.skillConflicts.length > 0,
+  };
+}
+
+function isInfoWarning(warning: string, shared?: ApplyOptions["shared"]): boolean {
   return (
     warning.includes(" client unverified") ||
     warning.startsWith("Keeping local MCP ") ||
     warning.startsWith("Keeping external link ") ||
     warning.startsWith("Keeping local package ") ||
-    warning.startsWith("Keeping local settings ")
+    warning.startsWith("Keeping local settings ") ||
+    (shared === "keep" && warning.startsWith("Shared skills affect other clients. Kept "))
   );
 }
 
@@ -138,11 +294,50 @@ export function projectOnlyMcpBlockers(review?: Review): string[] {
   return [...names].sort();
 }
 
+function formatCompactResults(
+  results: ApplyPlan["results"],
+  hide: { hideProjectMcp: boolean; hideSkillConflicts: boolean },
+): string[] {
+  if (!results.length) return ["(nothing to apply)"];
+  const visible = results.filter((r) => {
+    if (isNoopResult(r)) return false;
+    if (hide.hideProjectMcp && r.kind === "mcp" && r.status === "skipped" && r.detail?.startsWith("Cannot disable globally."))
+      return false;
+    if (
+      hide.hideSkillConflicts &&
+      r.harness === "workspace" &&
+      r.kind === "skill" &&
+      r.status === "skipped" &&
+      r.detail?.startsWith("sync-external: conflict")
+    )
+      return false;
+    return true;
+  });
+  const summary = summarizeResults(results);
+  const lines = visible.map(
+    (r) =>
+      `${r.status.padEnd(8)} ${r.harness}/${r.kind}/${r.name} ${r.action}${
+        r.detail ? ` — ${r.detail}` : ""
+      }`,
+  );
+  if (!lines.length && !summary.skipped && !summary.error) lines.push("(no changes)");
+  const bits = [
+    `${summary.total} checked`,
+    summary.changed ? `${summary.changed} changed` : null,
+    summary.planned ? `${summary.planned} planned` : null,
+    summary.skipped ? `${summary.skipped} skipped` : null,
+    summary.error ? `${summary.error} error` : null,
+    summary.noop ? `${summary.noop} noop` : null,
+  ].filter(Boolean);
+  lines.push(bits.join(", "));
+  return lines;
+}
+
 export function formatReviewLines(review: Review, verbose = true): string[] {
   const plan = review.plan;
   if (!plan) return review.lines;
   const { files, results, targets, profile } = plan;
-  const header = `Changes · ${profile.name} · ${targets.join(", ")}`;
+  const header = review.title ?? `Changes · ${profile.name} · ${targets.join(", ")}`;
   const shown = new Set(results.flatMap((r) => (r.paths ?? []).filter((p) => r.detail?.includes(p))));
   const additional = files.changes.filter((change) => !shown.has(change.path)).map(describeStep);
   if (verbose) {
@@ -155,16 +350,36 @@ export function formatReviewLines(review: Review, verbose = true): string[] {
       ...files.blockers.map((b) => "! " + b),
     ];
   }
-  const warnings = files.warnings.filter((w) => !isInfoWarning(w));
-  const hidden = files.warnings.length - warnings.length;
+  const keptProjectMcp: Array<{ harness: string; name: string }> = [];
+  const warnings: string[] = [];
+  let hidden = 0;
+  for (const w of files.warnings) {
+    const pm = w.match(KEPT_PROJECT_MCP_RE);
+    if (pm) {
+      keptProjectMcp.push({ harness: pm[1]!, name: pm[2]! });
+      continue;
+    }
+    if (isInfoWarning(w, review.shared)) {
+      hidden++;
+      continue;
+    }
+    warnings.push(w);
+  }
+  const blockers = formatCompactBlockers(review);
+  const projectNote = keptProjectMcp.length
+    ? [
+        `? Kept ${keptProjectMcp.length} project-only MCP${keptProjectMcp.length === 1 ? "" : "s"} in ${[...new Set(keptProjectMcp.map((m) => m.harness))].join("/")} (need --project to disable · v for list)`,
+      ]
+    : [];
   return [
     header,
     ...(review.saved ?? []),
-    ...files.blockers.map((b) => "! " + b),
-    ...formatResults(results).split("\n"),
+    ...blockers.lines,
+    ...formatCompactResults(results, blockers),
     ...additional,
+    ...projectNote,
     ...warnings.map((w) => "? " + w),
-    ...(hidden ? [`? ${hidden} info warning${hidden === 1 ? "" : "s"} hidden (v to show)`] : []),
+    ...(hidden ? [`? ${hidden} info detail${hidden === 1 ? "" : "s"} hidden (v to show)`] : []),
   ];
 }
 
@@ -190,6 +405,8 @@ export class Editor {
   external?: ApplyOptions["external"];
   shared?: ApplyOptions["shared"];
   scope?: ApplyScope;
+  keepProjectMcp = false;
+  private forceKeepProjectMcp = false;
   verbose = true;
   excluded = new Set<string>();
   lastOperation?: Operation;
@@ -218,6 +435,7 @@ export class Editor {
     };
     this.names = [...new Set([...profileNames, profileName])].sort();
     this.baselines.set(profileName, profile);
+    this.defaultPolicy();
   }
   get dryRun() {
     return this.options.dryRun;
@@ -251,11 +469,28 @@ export class Editor {
       }),
     );
   }
+  private defaultPolicy() {
+    const active = !!this.active;
+    this.external = active ? "keep" : undefined;
+    this.shared = active ? "keep" : undefined;
+    this.keepProjectMcp = active;
+    this.forceKeepProjectMcp = false;
+  }
   private resetPolicy() {
-    this.external = undefined;
-    this.shared = undefined;
+    this.defaultPolicy();
     this.scope = undefined;
     this.excluded.clear();
+  }
+  private stagedProjectMcpDisables(): string[] {
+    if (this.forceKeepProjectMcp) return [];
+    const out: string[] = [];
+    const patch = stagedToProfileMaps(this.state);
+    for (const [name, flags] of Object.entries(patch.mcp)) {
+      for (const id of ["cursor", "claude"] as const) {
+        if (flags[id] === false) out.push(`${id}/${name}`);
+      }
+    }
+    return out;
   }
   stagedOnly(): NonNullable<ApplyOptions["only"]> | undefined {
     const patch = stagedToProfileMaps(this.state);
@@ -293,19 +528,41 @@ export class Editor {
     return next;
   }
   excludeProjectOnlyMcp(review: Review): number {
-    let added = 0;
-    for (const name of projectOnlyMcpBlockers(review)) {
-      const key = "mcp/" + name;
-      if (!this.excluded.has(key)) {
-        this.excluded.add(key);
-        added++;
-      }
+    const blockers = projectOnlyMcpBlockers(review);
+    if (!blockers.length) return 0;
+    this.keepProjectMcp = true;
+    this.forceKeepProjectMcp = true;
+    return blockers.length;
+  }
+  resolveSafely(review: Review): boolean {
+    if (review.restore || (review.refresh && !review.previous)) return false;
+    const s = classifyBlockers(review.files.blockers);
+    let changed = false;
+    if (
+      (s.external || s.credentials.size > 0 || s.skillConflicts.length > 0) &&
+      this.external !== "keep"
+    ) {
+      this.external = "keep";
+      changed = true;
     }
-    return added;
+    if (
+      (s.shared || (s.skillConflicts.length > 0 && this.shared === "import")) &&
+      (!review.scope || review.scope === "full" || review.previous) &&
+      this.shared !== "keep"
+    ) {
+      this.shared = "keep";
+      changed = true;
+    }
+    if (s.projectMcp.length > 0 && (!this.keepProjectMcp || !this.forceKeepProjectMcp)) {
+      this.keepProjectMcp = true;
+      this.forceKeepProjectMcp = true;
+      changed = true;
+    }
+    return changed;
   }
   toggleVerbose(review: Review): Review {
     this.verbose = !this.verbose;
-    if (!review.plan || review.refresh) return review;
+    if (!review.plan || (review.refresh && !review.previous)) return review;
     return { ...review, lines: formatReviewLines(review, this.verbose) };
   }
   get incoming() {
@@ -527,6 +784,8 @@ export class Editor {
         harness,
         external: this.external,
         shared: only || harness ? undefined : this.shared,
+        keepProjectMcp: this.keepProjectMcp,
+        strictProjectMcp: this.stagedProjectMcpDisables(),
         project: this.options.project,
         exclude: [...this.excluded],
       },
@@ -539,6 +798,8 @@ export class Editor {
       scope,
       external: this.external,
       shared: only || harness ? undefined : this.shared,
+      keepProjectMcp: this.keepProjectMcp,
+      canSave: this.dirty,
       lines: [],
     };
     review.lines = formatReviewLines(review, this.verbose);
@@ -557,6 +818,23 @@ export class Editor {
           (s) => !plan.results.some((r) => s.startsWith(r.harness + "/" + r.kind + "/" + r.name + " ")),
         )
       : files.descriptions;
+    if (options.previous && plan) {
+      const review: Review = {
+        files,
+        plan,
+        title: "Changes · " + label,
+        saved: extra,
+        scope: "full",
+        external: this.external,
+        shared: this.shared,
+        keepProjectMcp: this.keepProjectMcp,
+        lines: [],
+        ...options,
+        refresh: () => this.action(label, prepare, options),
+      };
+      review.lines = formatReviewLines(review, this.verbose);
+      return review;
+    }
     const lines = [
       "Changes · " + label,
       ...extra,
@@ -613,7 +891,9 @@ export const help = [
   "D / E   Entire tab on selected clients",
   "c / C   Copy focused / filtered rows from draft",
   "z       Exclude focused resource from this apply",
-  "i k x   In Changes: import skills, keep local, strict cleanup",
-  "s / l   In Changes: import shared / leave shared alone",
+  "f       In Changes: resolve policy/project-only MCP blockers safely",
+  "w       In Changes: save profile draft without applying to clients",
+  "k i x   In Changes: local resources keep / import / strict",
+  "l / s   In Changes: shared skills keep / import",
   "q       Exit · unsaved drafts prompt before closing",
 ];

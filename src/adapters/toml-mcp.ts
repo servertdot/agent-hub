@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseTOML, getStaticTOMLValue, type AST } from "toml-eslint-parser";
 import { readText, writeText } from "../changes.ts";
-import { isSameNameEnvRef } from "../secrets.ts";
+import { bearerEnvVar, isSameNameEnvRef } from "../secrets.ts";
 import type { HarnessId, McpRef, McpServer, OpResult } from "../types.ts";
 
 /** Line range [start, end) of mcp_servers.<name> plus dotted subtables. */
@@ -257,6 +257,13 @@ function tomlConnectionFields(entry: McpServer) {
       env[name] = value;
     }
   }
+  let bearerTokenEnvVar: string | undefined;
+  const httpHeaders: Record<string, string> = {};
+  for (const [name, value] of Object.entries(entry.headers ?? {})) {
+    const envVar = name.toLowerCase() === "authorization" ? bearerEnvVar(value) : undefined;
+    if (envVar) bearerTokenEnvVar = envVar;
+    else httpHeaders[name] = value;
+  }
   return {
     command: entry.command,
     args: entry.args,
@@ -264,7 +271,8 @@ function tomlConnectionFields(entry: McpServer) {
     cwd: entry.cwd,
     env: Object.keys(env).length ? env : undefined,
     env_vars: inherited.length ? inherited : undefined,
-    http_headers: entry.headers,
+    bearer_token_env_var: bearerTokenEnvVar,
+    http_headers: Object.keys(httpHeaders).length ? httpHeaders : undefined,
   };
 }
 

@@ -58,6 +58,24 @@ export function normalizeServer(name: string, raw: unknown): McpServer {
     }
     if (Object.keys(env).length) input.env = env;
   }
+  if (raw.bearer_token_env_var !== undefined) {
+    if (
+      typeof raw.bearer_token_env_var !== "string" ||
+      !/^[A-Za-z_][A-Za-z_0-9]*$/.test(raw.bearer_token_env_var) ||
+      (input.headers !== undefined && !record(input.headers))
+    )
+      throw invalid();
+    const headers = { ...(input.headers ?? {}) } as Record<string, unknown>;
+    const expected = `Bearer \${${raw.bearer_token_env_var}}`;
+    const existing = headers.Authorization;
+    if (
+      existing !== undefined &&
+      (typeof existing !== "string" || canonicalReferences(existing) !== expected)
+    )
+      throw invalid();
+    headers.Authorization = expected;
+    input.headers = headers;
+  }
   const parsed = McpServerSchema.safeParse(input);
   if (!parsed.success) throw invalid();
   return parsed.data;

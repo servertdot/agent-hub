@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyReplacementsToText,
+  bearerEnvVar,
+  canSnapshotMcpServer,
   looksLikeSecretValue,
   scrubMcpCatalog,
   scrubMcpServer,
@@ -65,5 +67,24 @@ describe("secrets", () => {
     expect(servers.a?.env?.SERVICE_API_KEY).toBe("$SERVICE_API_KEY");
     expect(servers.b?.url).toBe("http://127.0.0.1:3845/mcp");
     expect(hits.length).toBe(1);
+  });
+
+  test("treats Bearer env references in Authorization headers as safe", () => {
+    expect(bearerEnvVar("Bearer $API_TOKEN")).toBe("API_TOKEN");
+    expect(bearerEnvVar("Bearer ${API_TOKEN}")).toBe("API_TOKEN");
+    expect(bearerEnvVar("Bearer ${env:API_TOKEN}")).toBe("API_TOKEN");
+    expect(bearerEnvVar("Bearer sk-literal-secret")).toBeUndefined();
+
+    for (const auth of ["Bearer $API_TOKEN", "Bearer ${API_TOKEN}", "Bearer ${env:API_TOKEN}"]) {
+      const server = { url: "https://mcp.example.com/mcp", headers: { Authorization: auth } };
+      expect(canSnapshotMcpServer("remote", server)).toBe(true);
+      expect(scrubMcpServer("remote", server).hits).toEqual([]);
+    }
+    const literal = {
+      url: "https://mcp.example.com/mcp",
+      headers: { Authorization: "Bearer sk-fake0000000000000000000000" },
+    };
+    expect(canSnapshotMcpServer("remote", literal)).toBe(false);
+    expect(scrubMcpServer("remote", literal).hits.length).toBe(1);
   });
 });

@@ -9,6 +9,7 @@ import { operationDetails, findOperation, history, operationTitle, type Operatio
 import {
   Editor,
   MergeConflict,
+  hasResolvableBlockers,
   projectOnlyMcpBlockers,
   reviewRestore,
   type EditorOptions,
@@ -58,11 +59,13 @@ export async function runNumberedMenu(options: EditorOptions) {
       else if (review) {
         print(review.lines.join("\n"));
         const policyStatus =
-          !review.restore && !review.refresh
+          !review.restore && (!review.refresh || review.previous)
             ? [
                 review.scope ? `scope: ${review.scope}` : null,
-                review.external ? `ext: ${review.external}` : null,
-                review.scope === "full" && review.shared ? `shared: ${review.shared}` : null,
+                review.external ? `local: ${review.external}` : null,
+                (review.scope === "full" || review.previous) && review.shared
+                  ? `shared: ${review.shared}`
+                  : null,
               ]
                 .filter(Boolean)
                 .join(" · ")
@@ -74,13 +77,15 @@ export async function runNumberedMenu(options: EditorOptions) {
             : [
                 "a/Enter confirm",
                 "q cancel",
+                hasResolvableBlockers(review) ? "f resolve safely" : null,
+                !review.refresh && editor.dirty ? "w save draft" : null,
                 !review.refresh && editor.availableScopes().length > 1 ? "o scope" : null,
-                !review.refresh && projectOnlyMcpBlockers(review).length ? "e skip MCP" : null,
-                "i import · k keep · x strict",
+                projectOnlyMcpBlockers(review).length ? "e skip MCP" : null,
+                "k keep · i import · x strict",
                 !review.scope || review.scope === "full" || review.previous
-                  ? "s/l import/keep shared"
+                  ? "l/s keep/import shared"
                   : null,
-                review.plan && !review.refresh ? "v warnings" : null,
+                review.plan && (!review.refresh || review.previous) ? "v details" : null,
               ]
                 .filter(Boolean)
                 .join(" · "),
@@ -168,16 +173,25 @@ export async function runNumberedMenu(options: EditorOptions) {
               review = undefined;
               review = await editor.rebuild(current);
             }
+          } else if (line === "w" && !review.restore && !review.refresh) {
+            if (!editor.dirty) print("Nothing staged to save");
+            else {
+              print((await editor.save()) + " (clients unchanged)");
+              review = undefined;
+            }
+          } else if (line === "f" && !review.restore && (!review.refresh || review.previous)) {
+            if (!editor.resolveSafely(review)) print("No policy blockers to resolve automatically");
+            else review = await editor.rebuild(review);
           } else if (line === "o" && !review.restore && !review.refresh) {
             if (editor.availableScopes().length <= 1) print("Only full scope available");
             else {
               editor.cycleScope();
               review = await editor.rebuild(review);
             }
-          } else if (line === "e" && !review.restore && !review.refresh) {
+          } else if (line === "e" && !review.restore && (!review.refresh || review.previous)) {
             if (!editor.excludeProjectOnlyMcp(review)) print("No project-only MCP blockers");
             else review = await editor.rebuild(review);
-          } else if (line === "v" && review.plan && !review.refresh) {
+          } else if (line === "v" && review.plan && (!review.refresh || review.previous)) {
             review = editor.toggleVerbose(review);
           } else if (
             !review.restore &&

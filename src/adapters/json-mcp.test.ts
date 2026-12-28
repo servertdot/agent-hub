@@ -99,4 +99,24 @@ describe("json-mcp", () => {
     });
     expect(repeat.action).toBe("noop");
   });
+
+  test("formats header env references per harness syntax", () => {
+    const entry = {
+      url: "https://mcp.example.com/mcp",
+      headers: { Authorization: "Bearer ${API_TOKEN}" },
+    };
+    expect(jsonConnectionFields("cursor", entry)).toEqual({
+      url: "https://mcp.example.com/mcp",
+      headers: { Authorization: "Bearer ${env:API_TOKEN}" },
+    });
+    expect(jsonConnectionFields("claude", entry)).toEqual({
+      url: "https://mcp.example.com/mcp",
+      type: "http",
+      headers: { Authorization: "Bearer ${API_TOKEN}" },
+    });
+    expect(jsonConnectionFields("pi", entry)).toEqual({
+      url: "https://mcp.example.com/mcp",
+      headers: { Authorization: "Bearer ${API_TOKEN}" },
+    });
+  });
 });

@@ -115,8 +115,8 @@ async function scrubTomlMcpFile(
       const key = m[2]!;
       const value = m[3]!;
       if (isEnvRef(value)) continue;
-      // Never rewrite path/url fields even if the string looks opaque
-      if (/^(command|cwd|url|args)$/i.test(key)) continue;
+      // Never rewrite path/url/env-var-name fields even if the key contains "token"
+      if (/^(command|cwd|url|args|bearer_token_env_var)$/i.test(key)) continue;
       if (!(SENSITIVE_KEY.test(key) || looksLikeSecretValue(value))) continue;
       const ref = envRefForKey(key);
       const whole = m[0]!;

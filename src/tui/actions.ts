@@ -135,6 +135,7 @@ export class Actions {
                 project: e.options.project,
                 external: e.external,
                 shared: e.shared,
+                keepProjectMcp: e.keepProjectMcp,
               },
               files,
             );

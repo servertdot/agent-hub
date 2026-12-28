@@ -11,6 +11,16 @@ import { McpServerSchema } from "../types.ts";
 import { isSameNameEnvRef } from "../secrets.ts";
 import type { HarnessId, McpRef, McpServer, OpResult } from "../types.ts";
 
+function formatHeaderEnvRefs(harness: HarnessId, value: string): string {
+  return value.replace(
+    /(?<![\\$])\$(?:\{(?:env:)?([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (_, braced, plain) => {
+      const name = braced ?? plain;
+      return harness === "cursor" ? `\${env:${name}}` : `\${${name}}`;
+    },
+  );
+}
+
 /** Project a catalog MCP entry into the JSON shape a harness expects.
  * Same-name env refs (e.g. TOKEN: "$TOKEN") are omitted so harnesses inherit
  * the host variable instead of overwriting it with a literal string. */
@@ -23,6 +33,13 @@ export function jsonConnectionFields(harness: HarnessId, entry: McpServer): Reco
     }
     if (Object.keys(env).length) out.env = env;
     else delete out.env;
+  }
+  if (entry.headers) {
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(entry.headers)) {
+      headers[name] = formatHeaderEnvRefs(harness, value);
+    }
+    out.headers = headers;
   }
   if (harness === "claude" && entry.url && !entry.type) out.type = "http";
   if (harness === "antigravity" && entry.url) {

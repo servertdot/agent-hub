@@ -42,6 +42,10 @@ export type ApplyOptions = {
   project?: string;
   exclude?: string[];
   removedMcp?: string;
+  /** Leave Cursor/Claude MCPs untouched when disabling globally without --project. */
+  keepProjectMcp?: boolean;
+  /** Harness/name keys (e.g. "cursor/Figma") that must still block instead of being auto-kept. */
+  strictProjectMcp?: string[];
   /** A partial projection never activates a profile or reconciles an unrelated row. */
   only?: Array<{ kind: "skill" | "mcp"; name: string; ids: HarnessId[] }>;
   /** Watch may import only the exact paths approved by its scan. */
@@ -324,6 +328,29 @@ export async function planApply(
             continue;
           }
           if (current.enabled && !opts.external) externalChoice();
+        }
+        if (
+          current &&
+          !enabled &&
+          (id === "cursor" || id === "claude") &&
+          !inv.project &&
+          opts.keepProjectMcp &&
+          !opts.strictProjectMcp?.includes(`${id}/${name}`)
+        ) {
+          warn(`Keeping project-only MCP ${id}/${name} (use --project to disable)`);
+          results.push({
+            harness: id,
+            kind: "mcp",
+            name,
+            action: "noop",
+            status: "ok",
+            paths: [file],
+            before: current.enabled ? "enabled" : "disabled",
+            after: current.enabled ? "enabled" : "disabled",
+            client: clientNote(id, inv.project, enabled),
+            detail: "project-only · kept without --project",
+          });
+          continue;
         }
         let definition = entry && !("preserveHarnessSettings" in entry) ? entry : undefined;
         if (definition) checkSupport(name, definition, id);

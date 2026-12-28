@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { canonicalServer, normalizeServer } from "../mcp-input.ts";
 import {
   findMcpBlock,
   isMcpEnabledInBlock,
@@ -75,4 +76,18 @@ test("Codex inherits same-name references and keeps literal env values", () => {
     env: { MODE: "local" },
   });
   expect(block).not.toContain("$");
+});
+
+test("Codex translates Bearer env header into bearer_token_env_var and round-trips", () => {
+  const entry = {
+    url: "https://mcp.example.com/mcp",
+    headers: { Authorization: "Bearer ${API_TOKEN}" },
+  };
+  const block = renderTomlMcpBlock("remote", entry);
+  const parsed = readTomlMcpServers(block).remote!;
+  expect(parsed.bearer_token_env_var).toBe("API_TOKEN");
+  expect(parsed.http_headers).toBeUndefined();
+  expect(canonicalServer(normalizeServer("remote", parsed), "codex")).toEqual(
+    canonicalServer(entry, "codex"),
+  );
 });
